@@ -1,0 +1,637 @@
+/* Revisione degli interventi: mappa, linea del tempo e chat che scorrono insieme.
+   Niente librerie: la mappa e' disegnata qui (tessere di una carta di fondo, scie, posizioni).
+   Regola dello stack: un testo arrivato dal server non diventa mai codice della pagina (solo textContent). */
+"use strict";
+
+const FUSO = "Europe/Rome";
+const COLORI = ["#4fc3f7", "#ffb74d", "#81c784", "#f06292", "#ba68c8", "#fff176", "#4db6ac", "#ff8a65", "#9fa8da", "#a1887f", "#e6ee9c", "#90a4ae"];
+const BUCO = 180;            // secondi senza posizioni oltre i quali uno non e' piu' "sulla mappa": il minimo.
+                             // Per chi manda di rado (una radio LoRa, un campo base) vale tre volte il suo ritmo: tr.buco
+const CARTE = [
+  { nome: "OpenTopoMap", fonte: "© OpenStreetMap, SRTM · stile © OpenTopoMap (CC-BY-SA)", massimo: 17,
+    indirizzo: (z, x, y) => "https://{s}.tile.opentopomap.org/".replace("{s}", "abc"[(x + y) % 3]) + z + "/" + x + "/" + y + ".png" },
+  { nome: "OpenStreetMap", fonte: "© OpenStreetMap", massimo: 19,
+    indirizzo: (z, x, y) => "https://tile.openstreetmap.org/" + z + "/" + x + "/" + y + ".png" },
+  { nome: "nessuna carta", fonte: "", massimo: 19, indirizzo: null }
+];
+
+const $ = (id) => document.getElementById(id);
+function el(tipo, cose, figli) {
+  const e = document.createElement(tipo);
+  for (const [k, v] of Object.entries(cose || {})) {
+    if (k === "testo") e.textContent = v;
+    else if (k === "classe") e.className = v;
+    else if (k === "su") for (const [evento, f] of Object.entries(v)) e.addEventListener(evento, f);
+    else e.setAttribute(k, v);
+  }
+  for (const f of figli || []) e.append(f);
+  return e;
+}
+function svuota(e) { while (e.firstChild) e.removeChild(e.firstChild); }
+
+// --- orari: sempre in ora italiana, qualunque sia l'orologio di chi guarda -------------------------------------
+const fmtOra = new Intl.DateTimeFormat("it-IT", { timeZone: FUSO, hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const fmtBreve = new Intl.DateTimeFormat("it-IT", { timeZone: FUSO, hour: "2-digit", minute: "2-digit", hour12: false });
+const fmtGiorno = new Intl.DateTimeFormat("it-IT", { timeZone: FUSO, day: "2-digit", month: "2-digit", year: "numeric" });
+const fmtPezzi = new Intl.DateTimeFormat("en-CA", { timeZone: FUSO, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const ora = (t) => fmtOra.format(new Date(t * 1000));
+const oraBreve = (t) => fmtBreve.format(new Date(t * 1000));
+const giorno = (t) => fmtGiorno.format(new Date(t * 1000));
+function pezzi(t) {
+  const p = {};
+  for (const x of fmtPezzi.formatToParts(new Date(t * 1000))) p[x.type] = x.value;
+  if (p.hour === "24") p.hour = "00";
+  return p;
+}
+function daItalia(data, orario) {            // "2026-11-24", "09:30" in Italia -> secondi dal 1970
+  const [a, m, g] = data.split("-").map(Number), [h, mi] = orario.split(":").map(Number);
+  const voluto = Date.UTC(a, m - 1, g, h, mi) / 1000;
+  let t = voluto;
+  for (let giro = 0; giro < 3; giro++) {
+    const p = pezzi(t);
+    const visto = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) / 1000;
+    t += voluto - visto;
+  }
+  return Math.round(t);
+}
+
+// --- stato ---------------------------------------------------------------------------------------------------
+const S = {
+  dati: null, salvato: null, segni: [], t: 0, va: false, velocita: 30, scia: 1800,
+  nascosti: new Set(), scelto: null, canaliScelti: new Set(), canali: [], carta: 0, statoServer: null, sporco: false
+};
+
+async function chiedi(percorso, metodo, corpo) {
+  const r = await fetch(percorso, {
+    method: metodo || "GET", credentials: "same-origin",
+    headers: Object.assign({ "X-Takit-Revisione": "1" }, corpo ? { "Content-Type": "application/json" } : {}),
+    body: corpo ? JSON.stringify(corpo) : undefined
+  });
+  let d = null;
+  try { d = await r.json(); } catch (e) { /* risposta senza JSON */ }
+  if (!r.ok) throw new Error((d && d.errore) || ("la pagina ha risposto " + r.status));
+  return d;
+}
+function avvisa(testo, errore) {
+  const a = $("avviso");
+  a.hidden = !testo;
+  a.textContent = testo || "";
+  a.className = errore ? "errore" : "";
+}
+
+// --- la mappa ------------------------------------------------------------------------------------------------
+const M = { tela: $("mappa"), lat: 45.86, lon: 8.80, z: 12, larga: 0, alta: 0, tessere: new Map(), trascina: null, dita: new Map(), pizzico: 0 };
+const mondo = (z) => 256 * Math.pow(2, z);
+const xDi = (lon, z) => (lon + 180) / 360 * mondo(z);
+function yDi(lat, z) {
+  const s = Math.sin(Math.max(-85.05, Math.min(85.05, lat)) * Math.PI / 180);
+  return (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * mondo(z);
+}
+const lonDi = (x, z) => x / mondo(z) * 360 - 180;
+const latDi = (y, z) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / mondo(z)))) * 180 / Math.PI;
+function sulloSchermo(lat, lon) {
+  return [xDi(lon, M.z) - xDi(M.lon, M.z) + M.larga / 2, yDi(lat, M.z) - yDi(M.lat, M.z) + M.alta / 2];
+}
+function misura(tela) {
+  const r = tela.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  const larga = Math.max(50, Math.round(r.width)), alta = Math.max(50, Math.round(r.height));
+  if (tela.width !== Math.round(larga * d) || tela.height !== Math.round(alta * d)) { tela.width = Math.round(larga * d); tela.height = Math.round(alta * d); }
+  const c = tela.getContext("2d");
+  c.setTransform(d, 0, 0, d, 0, 0);
+  return [c, larga, alta];
+}
+function tessera(z, x, y) {
+  const carta = CARTE[S.carta];
+  if (!carta.indirizzo) return null;
+  const n = Math.pow(2, z);
+  if (y < 0 || y >= n) return null;
+  x = ((x % n) + n) % n;
+  const chiave = S.carta + "/" + z + "/" + x + "/" + y;
+  let t = M.tessere.get(chiave);
+  if (!t) {
+    if (M.tessere.size > 400) M.tessere.clear();
+    t = new Image();
+    t.referrerPolicy = "no-referrer";
+    t.onload = () => { t.pronta = true; ridisegna(); };
+    t.onerror = () => { t.rotta = true; };
+    t.src = carta.indirizzo(z, x, y);
+    M.tessere.set(chiave, t);
+  }
+  return t.pronta ? t : null;
+}
+function indiceFino(punti, t) {              // l'ultimo punto con orario <= t (-1 se nessuno)
+  let a = 0, b = punti.length - 1, r = -1;
+  while (a <= b) { const m = (a + b) >> 1; if (punti[m][0] <= t) { r = m; a = m + 1; } else b = m - 1; }
+  return r;
+}
+function doveA(tr, t) {                      // posizione di uno all'istante t: {lat, lon, fermo da quanto, quota}
+  const i = indiceFino(tr.punti, t);
+  if (i < 0) return null;
+  const p = tr.punti[i], q = tr.punti[i + 1];
+  if (q && q[0] - p[0] <= tr.buco) {
+    const k = (t - p[0]) / (q[0] - p[0]);
+    return { lat: p[1] + (q[1] - p[1]) * k, lon: p[2] + (q[2] - p[2]) * k, vecchio: 0, quota: p[3] };
+  }
+  return { lat: p[1], lon: p[2], vecchio: t - p[0], quota: p[3] };
+}
+function disegnaMappa() {
+  const [c, larga, alta] = misura(M.tela);
+  M.larga = larga; M.alta = alta;
+  c.fillStyle = "#0a1218"; c.fillRect(0, 0, larga, alta);
+  const z = Math.min(M.z, CARTE[S.carta].massimo), scala = Math.pow(2, M.z - z);
+  const cx = xDi(M.lon, z), cy = yDi(M.lat, z), lato = 256 * scala;
+  const x0 = Math.floor((cx - larga / 2 / scala) / 256), x1 = Math.floor((cx + larga / 2 / scala) / 256);
+  const y0 = Math.floor((cy - alta / 2 / scala) / 256), y1 = Math.floor((cy + alta / 2 / scala) / 256);
+  for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+    const px = (x * 256 - cx) * scala + larga / 2, py = (y * 256 - cy) * scala + alta / 2;
+    const t = tessera(z, x, y);
+    if (t) c.drawImage(t, px, py, lato + 0.5, lato + 0.5);
+    else { c.strokeStyle = "#16262f"; c.strokeRect(px, py, lato, lato); }
+  }
+  if (CARTE[S.carta].indirizzo) { c.fillStyle = "rgba(8,16,22,.28)"; c.fillRect(0, 0, larga, alta); }
+  if (!S.dati) return;
+  // oggetti messi sulla mappa, da quando compaiono
+  c.font = "600 12px system-ui, sans-serif"; c.textBaseline = "middle";
+  for (const o of S.dati.oggetti) {
+    if (o.t > S.t) continue;
+    const [x, y] = sulloSchermo(o.lat, o.lon);
+    if (x < -50 || y < -50 || x > larga + 50 || y > alta + 50) continue;
+    c.fillStyle = "#ffb74d"; c.strokeStyle = "#06202c"; c.lineWidth = 2;
+    c.beginPath(); c.rect(x - 5, y - 5, 10, 10); c.fill(); c.stroke();
+    etichetta(c, o.nome, x + 9, y, "#ffb74d");
+  }
+  // scie e posizioni
+  const chiParla = new Set();
+  for (const m of S.dati.chat) if (m.t <= S.t && S.t - m.t < 20 * Math.max(1, S.velocita / 30)) chiParla.add(m.da);
+  M.bersagli = [];
+  for (const tr of S.dati.tracce) {
+    if (S.nascosti.has(tr.uid)) continue;
+    const ultimo = indiceFino(tr.punti, S.t);
+    if (ultimo < 0) continue;
+    const primo = S.scia ? Math.max(0, indiceFino(tr.punti, S.t - S.scia) + 1) : 0;
+    const scelto = S.scelto === tr.uid;
+    c.strokeStyle = tr.colore; c.lineWidth = scelto ? 4 : 2.5; c.globalAlpha = scelto ? 1 : 0.85; c.lineJoin = "round";
+    c.beginPath();
+    let penna = false;
+    for (let i = primo; i <= ultimo; i++) {
+      const p = tr.punti[i], [x, y] = sulloSchermo(p[1], p[2]);
+      if (!penna || p[0] - tr.punti[i - 1][0] > tr.buco) c.moveTo(x, y); else c.lineTo(x, y);
+      penna = true;
+    }
+    const qui = doveA(tr, S.t);
+    const [x, y] = sulloSchermo(qui.lat, qui.lon);
+    if (!qui.vecchio) c.lineTo(x, y);
+    c.stroke(); c.globalAlpha = 1;
+    const perso = qui.vecchio > tr.buco;
+    if (chiParla.has(tr.nome)) { c.strokeStyle = "#fff"; c.lineWidth = 2; c.beginPath(); c.arc(x, y, 13, 0, 7); c.stroke(); }
+    c.beginPath(); c.arc(x, y, scelto ? 8 : 6, 0, 7);
+    c.lineWidth = 2; c.strokeStyle = perso ? tr.colore : "#06202c"; c.fillStyle = perso ? "#0a1218" : tr.colore;
+    c.fill(); c.stroke();
+    etichetta(c, tr.nome + (perso ? " (ultima " + oraBreve(S.t - qui.vecchio) + ")" : ""), x + 11, y, perso ? "#8ea3b0" : "#e6eef3");
+    M.bersagli.push([x, y, tr.uid]);
+  }
+}
+function etichetta(c, testo, x, y, colore) {
+  c.lineWidth = 3; c.strokeStyle = "rgba(6,16,22,.9)"; c.strokeText(testo, x, y);
+  c.fillStyle = colore; c.fillText(testo, x, y);
+}
+function inquadra() {
+  if (!S.dati) return;
+  let a = 90, b = -90, c = 180, d = -180, n = 0;
+  for (const tr of S.dati.tracce) {
+    if (S.nascosti.has(tr.uid)) continue;
+    for (const p of tr.punti) { a = Math.min(a, p[1]); b = Math.max(b, p[1]); c = Math.min(c, p[2]); d = Math.max(d, p[2]); n++; }
+  }
+  for (const o of S.dati.oggetti) { a = Math.min(a, o.lat); b = Math.max(b, o.lat); c = Math.min(c, o.lon); d = Math.max(d, o.lon); n++; }
+  if (!n) return;
+  M.lat = (a + b) / 2; M.lon = (c + d) / 2;
+  const r = M.tela.getBoundingClientRect();
+  for (M.z = 17; M.z > 3; M.z--) {
+    if (xDi(d, M.z) - xDi(c, M.z) < r.width * 0.8 && yDi(a, M.z) - yDi(b, M.z) < r.height * 0.8) break;
+  }
+  ridisegna();
+}
+function zoom(passo, px, py) {
+  const z = Math.max(3, Math.min(19, M.z + passo));
+  if (z === M.z) return;
+  if (px === undefined) { px = M.larga / 2; py = M.alta / 2; }
+  const lon = lonDi(xDi(M.lon, M.z) + px - M.larga / 2, M.z), lat = latDi(yDi(M.lat, M.z) + py - M.alta / 2, M.z);
+  M.z = z;
+  M.lon = lonDi(xDi(lon, z) - (px - M.larga / 2), z); M.lat = latDi(yDi(lat, z) - (py - M.alta / 2), z);
+  ridisegna();
+}
+function posto(e, tela) { const r = tela.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+M.tela.addEventListener("pointerdown", (e) => {
+  M.tela.setPointerCapture(e.pointerId);
+  M.dita.set(e.pointerId, posto(e, M.tela));
+  if (M.dita.size === 1) M.trascina = { x: e.clientX, y: e.clientY, cx: xDi(M.lon, M.z), cy: yDi(M.lat, M.z), mosso: false };
+  else if (M.dita.size === 2) { const [p, q] = [...M.dita.values()]; M.pizzico = Math.hypot(p[0] - q[0], p[1] - q[1]); M.trascina = null; }
+});
+M.tela.addEventListener("pointermove", (e) => {
+  if (!M.dita.has(e.pointerId)) return;
+  M.dita.set(e.pointerId, posto(e, M.tela));
+  if (M.dita.size === 2 && M.pizzico) {
+    const [p, q] = [...M.dita.values()], ora2 = Math.hypot(p[0] - q[0], p[1] - q[1]);
+    if (ora2 > M.pizzico * 1.5) { zoom(1, (p[0] + q[0]) / 2, (p[1] + q[1]) / 2); M.pizzico = ora2; }
+    else if (ora2 < M.pizzico / 1.5) { zoom(-1, (p[0] + q[0]) / 2, (p[1] + q[1]) / 2); M.pizzico = ora2; }
+  } else if (M.trascina) {
+    const dx = e.clientX - M.trascina.x, dy = e.clientY - M.trascina.y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) M.trascina.mosso = true;
+    M.lon = lonDi(M.trascina.cx - dx, M.z); M.lat = latDi(M.trascina.cy - dy, M.z);
+    ridisegna();
+  }
+});
+function ditoSu(e) {
+  const era = M.trascina;
+  M.dita.delete(e.pointerId);
+  if (M.dita.size < 2) M.pizzico = 0;
+  if (M.dita.size === 0) M.trascina = null;
+  if (e.type === "pointerup" && era && !era.mosso && M.bersagli) {          // un tocco: scegli chi c'e' sotto
+    const [x, y] = posto(e, M.tela);
+    let meglio = null, quanto = 22;
+    for (const [bx, by, uid] of M.bersagli) { const d = Math.hypot(bx - x, by - y); if (d < quanto) { quanto = d; meglio = uid; } }
+    scegli(meglio);
+  }
+}
+M.tela.addEventListener("pointerup", ditoSu);
+M.tela.addEventListener("pointercancel", ditoSu);
+M.tela.addEventListener("wheel", (e) => { e.preventDefault(); const [x, y] = posto(e, M.tela); zoom(e.deltaY < 0 ? 1 : -1, x, y); }, { passive: false });
+$("piu").addEventListener("click", () => zoom(1));
+$("meno").addEventListener("click", () => zoom(-1));
+$("centra").addEventListener("click", inquadra);
+$("carta").addEventListener("click", () => { S.carta = (S.carta + 1) % CARTE.length; scriviFonte(); ridisegna(); });
+function scriviFonte() { $("mappa-fonte").textContent = CARTE[S.carta].fonte; $("carta").title = "Carta di fondo: " + CARTE[S.carta].nome + " (premi per cambiare)"; }
+
+// --- la linea del tempo ----------------------------------------------------------------------------------------
+const T = { tela: $("tempo"), margine: 150, riga: 22, cima: 44, larga: 0, righe: [], trascina: false };
+function xDelTempo(t) { return T.margine + (t - S.dati.da) / (S.dati.a - S.dati.da) * (T.larga - T.margine - 10); }
+function tempoDaX(x) {
+  const k = (x - T.margine) / (T.larga - T.margine - 10);
+  return S.dati.da + Math.max(0, Math.min(1, k)) * (S.dati.a - S.dati.da);
+}
+function disegnaTempo() {
+  T.margine = window.innerWidth < 900 ? 96 : 150;
+  T.righe = S.dati ? S.dati.tracce : [];
+  T.tela.style.height = (T.cima + Math.max(1, T.righe.length) * T.riga + 8) + "px";
+  const [c, larga, alta] = misura(T.tela);
+  T.larga = larga;
+  c.fillStyle = "#0a1218"; c.fillRect(0, 0, larga, alta);
+  if (!S.dati) return;
+  const durata = S.dati.a - S.dati.da;
+  // il righello: una tacca "tonda" ogni tanto
+  const passi = [60, 300, 600, 900, 1800, 3600, 7200, 14400, 21600];
+  const passo = passi.find((p) => durata / p * 62 < larga - T.margine) || 43200;
+  c.font = "11px system-ui, sans-serif"; c.textBaseline = "middle"; c.textAlign = "center";
+  const primoGiro = Math.ceil(S.dati.da / passo) * passo;
+  for (let t = primoGiro; t <= S.dati.a; t += passo) {
+    const x = xDelTempo(t);
+    c.strokeStyle = "#1c2f3b"; c.beginPath(); c.moveTo(x + 0.5, 18); c.lineTo(x + 0.5, alta); c.stroke();
+    c.fillStyle = "#8ea3b0"; c.fillText(oraBreve(t), x, 9);
+  }
+  c.textAlign = "left";
+  // la riga delle chat
+  c.fillStyle = "#8ea3b0"; c.fillText("Chat", 8, 31);
+  for (const m of S.dati.chat) {
+    const x = xDelTempo(m.t);
+    c.fillStyle = m.t <= S.t ? "#ffb74d" : "#7a5a2a";
+    c.beginPath(); c.moveTo(x, 24); c.lineTo(x + 5, 31); c.lineTo(x, 38); c.lineTo(x - 5, 31); c.closePath(); c.fill();
+  }
+  // una riga per ognuno: una barra dove ci sono posizioni, vuoto dove mancano
+  T.righe.forEach((tr, i) => {
+    const y = T.cima + i * T.riga, nascosto = S.nascosti.has(tr.uid);
+    if (S.scelto === tr.uid) { c.fillStyle = "#14232e"; c.fillRect(0, y, larga, T.riga); }
+    c.fillStyle = nascosto ? "#4a5b66" : "#e6eef3"; c.font = (S.scelto === tr.uid ? "600 " : "") + "12px system-ui, sans-serif";
+    let nome = tr.nome;
+    while (nome.length > 3 && c.measureText(nome).width > T.margine - 14) nome = nome.slice(0, -2) + "…";
+    c.fillText(nome, 8, y + T.riga / 2);
+    c.fillStyle = nascosto ? "#33424c" : tr.colore; c.globalAlpha = nascosto ? 1 : 0.9;
+    for (const [da, a] of tr.tratti) {
+      const x = xDelTempo(da);
+      c.fillRect(x, y + 6, Math.max(2, xDelTempo(a) - x), T.riga - 12);
+    }
+    c.globalAlpha = 1;
+  });
+  // i segnalibri e il cursore
+  for (const g of S.segni) {
+    const x = xDelTempo(g.t);
+    c.strokeStyle = "#f06292"; c.setLineDash([4, 3]); c.beginPath(); c.moveTo(x + 0.5, 16); c.lineTo(x + 0.5, alta); c.stroke(); c.setLineDash([]);
+    c.fillStyle = "#f06292"; c.beginPath(); c.moveTo(x, 14); c.lineTo(x + 9, 18); c.lineTo(x, 22); c.closePath(); c.fill();
+  }
+  const x = xDelTempo(S.t);
+  c.strokeStyle = "#fff"; c.lineWidth = 1.5; c.beginPath(); c.moveTo(x, 14); c.lineTo(x, alta); c.stroke(); c.lineWidth = 1;
+  c.fillStyle = "#fff"; c.beginPath(); c.moveTo(x - 6, 14); c.lineTo(x + 6, 14); c.lineTo(x, 22); c.closePath(); c.fill();
+}
+function cerca(e) {
+  if (!S.dati) return;
+  const [x, y] = posto(e, T.tela);
+  if (x < T.margine - 4 && e.type === "pointerdown") {        // un tocco sul nome: sceglilo
+    const i = Math.floor((y - T.cima) / T.riga);
+    if (T.righe[i]) scegli(T.righe[i].uid === S.scelto ? null : T.righe[i].uid);
+    return false;
+  }
+  vaiA(tempoDaX(x));
+  return true;
+}
+T.tela.addEventListener("pointerdown", (e) => { if (cerca(e)) { T.trascina = true; T.tela.setPointerCapture(e.pointerId); } });
+T.tela.addEventListener("pointermove", (e) => { if (T.trascina) cerca(e); });
+T.tela.addEventListener("pointerup", () => { T.trascina = false; });
+T.tela.addEventListener("pointercancel", () => { T.trascina = false; });
+
+// --- il replay -----------------------------------------------------------------------------------------------
+let inAttesa = false, ultimoGiro = 0;
+function ridisegna() {
+  if (inAttesa) return;
+  inAttesa = true;
+  requestAnimationFrame((adesso) => {
+    inAttesa = false;
+    if (S.va && S.dati) {
+      const passato = Math.min(0.25, (adesso - ultimoGiro) / 1000);
+      S.t += passato * S.velocita;
+      if (S.t >= S.dati.a) { S.t = S.dati.a; avvia(false); }
+    }
+    ultimoGiro = adesso;
+    disegnaMappa(); disegnaTempo(); aggiornaOrario();
+    if (S.va) ridisegna();
+  });
+}
+function aggiornaOrario() {
+  $("adesso").textContent = S.dati ? ora(S.t) : "--:--:--";
+  segnaChat();
+}
+function avvia(si) {
+  if (!S.dati) return;
+  if (si && S.t >= S.dati.a - 0.5) S.t = S.dati.da;
+  S.va = si;
+  $("vai").textContent = si ? "❚❚" : "▶";
+  $("vai").setAttribute("aria-label", si ? "Pausa" : "Avvia");
+  ultimoGiro = performance.now();
+  ridisegna();
+}
+function vaiA(t) { if (!S.dati) return; S.t = Math.max(S.dati.da, Math.min(S.dati.a, t)); ridisegna(); }
+function scegli(uid) {
+  S.scelto = uid;
+  for (const riga of $("p-persone").querySelectorAll(".persona")) riga.classList.toggle("scelta", riga.dataset.uid === uid);
+  ridisegna();
+}
+$("vai").addEventListener("click", () => avvia(!S.va));
+$("velocita").addEventListener("change", (e) => { S.velocita = +e.target.value; });
+$("scia").addEventListener("change", (e) => { S.scia = +e.target.value; ridisegna(); });
+document.addEventListener("keydown", (e) => {
+  if (!S.dati || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(e.target.tagName) || document.querySelector("dialog[open]")) return;
+  if (e.key === " ") { e.preventDefault(); avvia(!S.va); }
+  else if (e.key === "ArrowRight") vaiA(S.t + 30);
+  else if (e.key === "ArrowLeft") vaiA(S.t - 30);
+});
+window.addEventListener("resize", ridisegna);
+
+// --- il fianco: chat, persone, segnalibri -----------------------------------------------------------------------
+for (const l of $("linguette").children) l.addEventListener("click", () => {
+  for (const altra of $("linguette").children) {
+    altra.setAttribute("aria-selected", altra === l ? "true" : "false");
+    $(altra.getAttribute("aria-controls")).hidden = altra !== l;
+  }
+});
+let vociChat = [], ultimaChat = -2;
+function riempiChat() {
+  const p = $("p-chat"); svuota(p); vociChat = []; ultimaChat = -2;
+  if (!S.dati || !S.dati.chat.length) { p.append(el("p", { classe: "vuoto", testo: S.dati ? "Nessun messaggio in chat in questa finestra." : "Qui compaiono i messaggi della chat." })); return; }
+  for (const m of S.dati.chat) {
+    const verso = m.stanza && m.stanza !== "All Chat Rooms" ? " → " + m.stanza : "";
+    const voce = el("button", { type: "button", classe: "voce", su: { click: () => vaiA(m.t) } }, [
+      el("span", { classe: "testa" }, [el("span", { testo: ora(m.t) }), el("span", { classe: "chi", testo: m.da + verso })]),
+      el("span", { classe: "corpo", testo: m.testo })
+    ]);
+    p.append(voce); vociChat.push(voce);
+  }
+}
+function segnaChat() {
+  if (!S.dati || !vociChat.length) return;
+  let i = -1;
+  const chat = S.dati.chat;
+  let a = 0, b = chat.length - 1;
+  while (a <= b) { const m = (a + b) >> 1; if (chat[m].t <= S.t) { i = m; a = m + 1; } else b = m - 1; }
+  if (i === ultimaChat) return;
+  ultimaChat = i;
+  vociChat.forEach((v, n) => { v.classList.toggle("dopo", n > i); v.classList.toggle("ora", n === i); });
+  if (i >= 0 && !$("p-chat").hidden) {
+    const v = vociChat[i], p = $("p-chat");
+    p.scrollTop = Math.max(0, v.offsetTop - p.offsetTop - p.clientHeight / 2 + v.offsetHeight / 2);
+  }
+}
+function riempiPersone() {
+  const p = $("p-persone"); svuota(p);
+  if (!S.dati || !S.dati.tracce.length) { p.append(el("p", { classe: "vuoto", testo: "Nessuna posizione in questa finestra." })); return; }
+  for (const tr of S.dati.tracce) {
+    const spunta = el("input", { type: "checkbox", "aria-label": "Mostra " + tr.nome });
+    spunta.checked = !S.nascosti.has(tr.uid);
+    spunta.addEventListener("change", () => { if (spunta.checked) S.nascosti.delete(tr.uid); else S.nascosti.add(tr.uid); ridisegna(); });
+    const colore = el("span", { classe: "colore" }); colore.style.background = tr.colore;
+    const riga = el("div", { classe: "persona", "data-uid": tr.uid }, [spunta, colore,
+      el("button", { type: "button", su: { click: () => { scegli(tr.uid); const q = doveA(tr, S.t) || { lat: tr.punti[0][1], lon: tr.punti[0][2] }; M.lat = q.lat; M.lon = q.lon; ridisegna(); } } }, [
+        el("span", { testo: tr.nome }),
+        el("small", { testo: oraBreve(tr.punti[0][0]) + "–" + oraBreve(tr.punti[tr.punti.length - 1][0]) + " · " + tr.km.toFixed(1) + " km · " + tr.punti.length + " posizioni" + (tr.squadra ? " · " + tr.squadra : "") })
+      ])]);
+    p.append(riga);
+  }
+}
+function riempiSegni() {
+  const p = $("p-segni"); svuota(p);
+  if (!S.segni.length) p.append(el("p", { classe: "vuoto", testo: "Nessun segnalibro. Ferma il replay sul momento che ti interessa e premi “⚑ Segna”." }));
+  S.segni.sort((a, b) => a.t - b.t);
+  for (const g of S.segni) {
+    p.append(el("div", { classe: "segno" }, [
+      el("button", { type: "button", classe: "voce", su: { click: () => vaiA(g.t) } }, [
+        el("span", { classe: "testa" }, [el("span", { testo: ora(g.t) })]), el("span", { classe: "corpo", testo: g.testo || "(senza testo)" })]),
+      el("button", { type: "button", classe: "via", "aria-label": "Togli il segnalibro", testo: "✕", su: { click: () => { S.segni = S.segni.filter((x) => x !== g); segniCambiati(); } } })
+    ]));
+  }
+}
+function segniCambiati() {
+  riempiSegni(); ridisegna();
+  if (S.salvato) {                                // un intervento gia' salvato: i segnalibri si salvano subito
+    chiedi("/api/interventi/" + S.salvato.id, "PUT", { segnalibri: S.segni }).then((s) => { S.salvato = s; }, (e) => avvisa("Segnalibro non salvato: " + e.message, true));
+  }
+}
+
+// --- caricare ------------------------------------------------------------------------------------------------
+function distanza(a, b) {
+  const r = Math.PI / 180, x = (b[2] - a[2]) * r * Math.cos((a[1] + b[1]) * r / 2), y = (b[1] - a[1]) * r;
+  return Math.hypot(x, y) * 6371;
+}
+function mostra(dati, salvato) {
+  dati.tracce = dati.tracce.filter((tr) => tr.punti.length);
+  dati.tracce.forEach((tr, i) => {
+    tr.colore = COLORI[i % COLORI.length];
+    tr.tratti = []; tr.km = 0;
+    const ritmi = [];
+    for (let n = 1; n < tr.punti.length; n++) ritmi.push(tr.punti[n][0] - tr.punti[n - 1][0]);
+    ritmi.sort((a, b) => a - b);
+    tr.buco = Math.max(BUCO, Math.min(3600, 3 * (ritmi[ritmi.length >> 1] || 0)));
+    let inizio = tr.punti[0][0];
+    for (let n = 1; n < tr.punti.length; n++) {
+      const scarto = tr.punti[n][0] - tr.punti[n - 1][0];
+      if (scarto > tr.buco) { tr.tratti.push([inizio, tr.punti[n - 1][0]]); inizio = tr.punti[n][0]; }
+      else { const d = distanza(tr.punti[n - 1], tr.punti[n]); if (d < 2) tr.km += d; }
+    }
+    tr.tratti.push([inizio, tr.punti[tr.punti.length - 1][0]]);
+  });
+  S.dati = dati; S.salvato = salvato || null; S.segni = salvato ? (salvato.segnalibri || []).slice() : [];
+  S.nascosti.clear(); S.scelto = null; S.t = dati.da; S.va = false;
+  $("mappa-vuota").hidden = true;
+  for (const id of ["vai", "segna", "salva", "verbale"]) $(id).disabled = false;
+  $("salva").textContent = salvato ? "Nome e note…" : "Salva…";
+  const k = $("kmz");
+  k.hidden = false;
+  k.href = salvato ? "/api/interventi/" + salvato.id + ".kmz" : "/api/finestra.kmz?da=" + dati.da + "&a=" + dati.a + "&canali=" + [...S.canaliScelti].join(",");
+  const c = dati.conti || {};
+  $("riepilogo").textContent = (salvato ? "Intervento salvato: " + salvato.nome + " · " : "") + giorno(dati.da) + " " + oraBreve(dati.da) + "–" + oraBreve(dati.a) +
+    " · " + dati.tracce.length + " sulla mappa · " + (c.punti || 0) + " posizioni · " + dati.chat.length + " messaggi · canali: " +
+    ((dati.canali || []).join(", ") || "tutti") + (dati.troncato ? " · ATTENZIONE: troppi dati, la finestra è stata troncata: scegline una più corta" : "");
+  riempiChat(); riempiPersone(); riempiSegni(); avvia(false); inquadra();
+  if (!dati.tracce.length && !dati.chat.length) avvisa("In questa finestra il TAK Server non ha né posizioni né chat. Se l'intervento è più vecchio della conservazione dei dati, non c'è più.");
+}
+$("scelta").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const g = $("giorno").value, dalle = $("dalle").value, alle = $("alle").value;
+  if (!g || !dalle || !alle) return;
+  let da = daItalia(g, dalle), a = daItalia(g, alle);
+  if (a <= da) a += 86400;                        // "dalle 22 alle 02": finisce il giorno dopo
+  $("carica").disabled = true; avvisa("Leggo il database del TAK Server…");
+  try {
+    const dati = await chiedi("/api/finestra?da=" + da + "&a=" + a + "&canali=" + [...S.canaliScelti].join(","));
+    avvisa(""); mostra(dati, null);
+  } catch (errore) { avvisa(errore.message, true); }
+  $("carica").disabled = false;
+});
+
+// --- i canali --------------------------------------------------------------------------------------------------
+function riempiCanali() {
+  const scatola = $("canali-elenco"); svuota(scatola);
+  for (const c of S.canali) {
+    if (c.nome === "__ANON__") continue;
+    const spunta = el("input", { type: "checkbox" });
+    spunta.addEventListener("change", () => { if (spunta.checked) S.canaliScelti.add(c.bit); else S.canaliScelti.delete(c.bit); scriviCanali(); });
+    scatola.append(el("label", {}, [spunta, el("span", { testo: c.nome })]));
+  }
+  if (!scatola.firstChild) scatola.append(el("p", { classe: "vuoto", testo: "Il TAK Server non ha ancora canali." }));
+  scriviCanali();
+}
+function scriviCanali() {
+  const nomi = S.canali.filter((c) => S.canaliScelti.has(c.bit)).map((c) => c.nome);
+  $("canali-apri").textContent = "Canali: " + (nomi.length ? (nomi.length > 2 ? nomi.length + " scelti" : nomi.join(", ")) : "tutti");
+}
+$("canali-apri").addEventListener("click", () => {
+  const e = $("canali-elenco"); e.hidden = !e.hidden; $("canali-apri").setAttribute("aria-expanded", String(!e.hidden));
+});
+document.addEventListener("click", (e) => { if (!$("canali-scatola").contains(e.target)) { $("canali-elenco").hidden = true; $("canali-apri").setAttribute("aria-expanded", "false"); } });
+
+// --- finestre: salvati, salva, segna ---------------------------------------------------------------------------
+for (const b of document.querySelectorAll("[data-chiudi]")) b.addEventListener("click", () => b.closest("dialog").close());
+async function apriSalvati() {
+  const scatola = $("salvati-elenco"); svuota(scatola);
+  $("d-salvati").showModal();
+  let elenco;
+  try { elenco = (await chiedi("/api/interventi")).interventi; }
+  catch (e) { scatola.append(el("p", { classe: "errore", testo: e.message })); return; }
+  $("salvati-apri").textContent = "Interventi salvati (" + elenco.length + ")";
+  if (!elenco.length) scatola.append(el("p", { classe: "vuoto", testo: "Ancora nessuno. Carica una finestra e premi “Salva…”." }));
+  for (const s of elenco) {
+    const riga = el("div", { classe: "riga" });
+    const apri = el("button", { type: "button", classe: "primo", testo: "Apri", su: { click: async () => {
+      apri.disabled = true;
+      try { const d = await chiedi("/api/interventi/" + s.id); $("d-salvati").close(); avvisa(""); mostra(d, d.salvato); }
+      catch (e) { avvisa(e.message, true); $("d-salvati").close(); }
+    } } });
+    const cancella = el("button", { type: "button", classe: "pericolo", testo: "Cancella", su: { click: () => {
+      if (cancella.dataset.sicuro !== "1") { cancella.dataset.sicuro = "1"; cancella.textContent = "Premi ancora per cancellare per sempre"; return; }
+      chiedi("/api/interventi/" + s.id, "DELETE").then(() => { if (S.salvato && S.salvato.id === s.id) { S.salvato = null; $("salva").textContent = "Salva…"; } apriSalvati(); }, (e) => { cancella.textContent = e.message; });
+    } } });
+    riga.append(apri, cancella);
+    scatola.append(el("div", { classe: "salvato" }, [
+      el("strong", { testo: s.nome }),
+      el("small", { testo: giorno(s.da) + " " + oraBreve(s.da) + "–" + oraBreve(s.a) + " · canali: " + ((s.canali || []).join(", ") || "tutti") }),
+      el("small", { testo: "Salvato da " + s.salvato_da + " il " + giorno(s.salvato_il) + " · " + ((s.conti || {}).tracce || 0) + " sulla mappa, " + ((s.conti || {}).chat || 0) + " messaggi" }),
+      riga]));
+  }
+}
+$("salvati-apri").addEventListener("click", apriSalvati);
+$("salva").addEventListener("click", () => {
+  $("s-errore").hidden = true;
+  $("d-salva-titolo").textContent = S.salvato ? "Nome e note dell'intervento" : "Salva questo intervento";
+  $("s-nome").value = S.salvato ? S.salvato.nome : "";
+  $("s-note").value = S.salvato ? (S.salvato.note || "") : "";
+  $("s-cosa").textContent = S.salvato ? "Posizioni e chat sono già salvate: qui cambi solo nome e note."
+    : "Salva una copia di posizioni e chat dal " + giorno(S.dati.da) + " " + oraBreve(S.dati.da) + " alle " + oraBreve(S.dati.a) + ", con i segnalibri. Resta anche dopo che il TAK Server ha cancellato i dati.";
+  $("d-salva").showModal();
+});
+$("s-conferma").addEventListener("click", async () => {
+  const nome = $("s-nome").value.trim(), note = $("s-note").value;
+  $("s-conferma").disabled = true;
+  try {
+    if (S.salvato) S.salvato = await chiedi("/api/interventi/" + S.salvato.id, "PUT", { nome, note, segnalibri: S.segni });
+    else {
+      const scheda = await chiedi("/api/interventi", "POST", { nome, note, da: S.dati.da, a: S.dati.a, canali: [...S.canaliScelti], segnalibri: S.segni });
+      const d = await chiedi("/api/interventi/" + scheda.id);
+      const t = S.t; mostra(d, d.salvato); vaiA(t);
+    }
+    $("d-salva").close(); avvisa("");
+    $("salva").textContent = "Nome e note…";
+  } catch (e) { $("s-errore").textContent = e.message; $("s-errore").hidden = false; }
+  $("s-conferma").disabled = false;
+});
+$("segna").addEventListener("click", () => {
+  avvia(false);
+  $("g-quando").textContent = "Alle " + ora(S.t) + " del " + giorno(S.t) + ".";
+  $("g-testo").value = "";
+  $("d-segna").showModal();
+});
+function confermaSegno() {
+  S.segni.push({ t: Math.round(S.t * 10) / 10, testo: $("g-testo").value.trim().slice(0, 200) });
+  $("d-segna").close(); segniCambiati();
+  if (!S.salvato) avvisa("Segnalibro messo. Resta solo se salvi l'intervento (“Salva…”).");
+}
+$("g-conferma").addEventListener("click", confermaSegno);
+$("g-testo").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); confermaSegno(); } });
+
+// --- il verbale: un testo da scaricare ------------------------------------------------------------------------
+$("verbale").addEventListener("click", () => {
+  const d = S.dati, r = [];
+  r.push("# " + (S.salvato ? S.salvato.nome : "Revisione dell'intervento"), "");
+  r.push("- Giorno: " + giorno(d.da), "- Orario: dalle " + oraBreve(d.da) + " alle " + oraBreve(d.a) + " (ora italiana)",
+    "- Canali: " + ((d.canali || []).join(", ") || "tutti"));
+  if (S.salvato) r.push("- Salvato da " + S.salvato.salvato_da + " il " + giorno(S.salvato.salvato_il));
+  if (S.salvato && S.salvato.note) r.push("", "## Note", "", S.salvato.note);
+  r.push("", "## Chi c'era", "", "| Nominativo | Prima posizione | Ultima posizione | Percorso | Tratti senza posizioni |", "|---|---|---|---|---|");
+  for (const tr of d.tracce) {
+    const buchi = tr.tratti.slice(1).map((x, i) => oraBreve(tr.tratti[i][1]) + "–" + oraBreve(x[0])).join(", ") || "nessuno";
+    r.push("| " + tr.nome.replace(/\|/g, "/") + " | " + ora(tr.punti[0][0]) + " | " + ora(tr.punti[tr.punti.length - 1][0]) + " | " + tr.km.toFixed(1) + " km | " + buchi + " |");
+  }
+  if (d.oggetti.length) { r.push("", "## Oggetti messi sulla mappa", ""); for (const o of d.oggetti) r.push("- " + ora(o.t) + " " + o.nome + " (" + o.lat.toFixed(5) + ", " + o.lon.toFixed(5) + ")"); }
+  if (S.segni.length) { r.push("", "## Momenti segnati", ""); for (const g of S.segni) r.push("- " + ora(g.t) + " " + (g.testo || "")); }
+  r.push("", "## Chat", "");
+  if (!d.chat.length) r.push("Nessun messaggio.");
+  for (const m of d.chat) r.push("- " + ora(m.t) + " **" + m.da + "**" + (m.stanza && m.stanza !== "All Chat Rooms" ? " (" + m.stanza + ")" : "") + ": " + m.testo.replace(/\s+/g, " "));
+  r.push("", "_Scritto dalla pagina Revisione di takit. Orari del TAK Server, in ora italiana._", "");
+  const p = pezzi(d.da), a = el("a", { download: "verbale-" + p.year + p.month + p.day + "-" + p.hour + p.minute + ".md" });
+  a.href = URL.createObjectURL(new Blob([r.join("\n")], { type: "text/markdown;charset=utf-8" }));
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+});
+
+// --- all'apertura ----------------------------------------------------------------------------------------------
+(async function apri() {
+  scriviFonte(); ridisegna();
+  let stato;
+  try { stato = await chiedi("/api/stato"); } catch (e) { avvisa("La pagina non riesce a parlare con il suo programma: " + e.message, true); return; }
+  S.statoServer = stato; S.canali = stato.canali || [];
+  riempiCanali();
+  $("salvati-apri").textContent = "Interventi salvati (" + (stato.salvati || 0) + ")";
+  const fine = stato.ultimo || Math.floor(Date.now() / 1000);
+  const p = pezzi(fine), inizio = pezzi(Math.max(fine - 3 * 3600, daItalia(p.year + "-" + p.month + "-" + p.day, "00:00")));
+  $("giorno").value = p.year + "-" + p.month + "-" + p.day;
+  $("dalle").value = inizio.hour + ":00";
+  $("alle").value = p.hour === "23" ? "23:59" : String(+p.hour + 1).padStart(2, "0") + ":00";
+  if (!stato.database) avvisa("Il database del TAK Server non risponde (" + (stato.motivo || "motivo non detto") + "). Si possono aprire solo gli interventi salvati.", true);
+  else if (!stato.primo) avvisa("Il TAK Server non ha ancora nessuna posizione da rivedere.");
+  else avvisa("Il TAK Server ha posizioni dal " + giorno(stato.primo) + " " + oraBreve(stato.primo) + " al " + giorno(stato.ultimo) + " " + oraBreve(stato.ultimo) + ". Quello che è più vecchio si rivede solo se è stato salvato.");
+})();

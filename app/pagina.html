@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Revisione degli interventi</title>
+<link rel="icon" href="/icona.svg">
+<link rel="stylesheet" href="/pagina.css">
+</head>
+<body>
+<header id="cima">
+  <h1>Revisione</h1>
+  <form id="scelta" autocomplete="off">
+    <label>Giorno <input type="date" id="giorno" required></label>
+    <label>Dalle <input type="time" id="dalle" required></label>
+    <label>Alle <input type="time" id="alle" required></label>
+    <div id="canali-scatola">
+      <button type="button" id="canali-apri" aria-expanded="false" aria-controls="canali-elenco">Canali: tutti</button>
+      <div id="canali-elenco" hidden></div>
+    </div>
+    <button type="submit" id="carica" class="primo">Carica</button>
+  </form>
+  <button type="button" id="salvati-apri">Interventi salvati</button>
+</header>
+<p id="avviso" role="status" hidden></p>
+<main id="banco">
+  <section id="mappa-scatola" aria-label="Mappa">
+    <canvas id="mappa"></canvas>
+    <div id="mappa-pulsanti">
+      <button type="button" id="piu" title="Avvicina" aria-label="Avvicina">+</button>
+      <button type="button" id="meno" title="Allontana" aria-label="Allontana">−</button>
+      <button type="button" id="centra" title="Inquadra tutti" aria-label="Inquadra tutti">◎</button>
+      <button type="button" id="carta" title="Cambia la carta di fondo" aria-label="Cambia la carta di fondo">▦</button>
+    </div>
+    <p id="mappa-vuota">Scegli giorno e orario e premi “Carica”, oppure apri un intervento salvato.</p>
+    <p id="mappa-fonte"></p>
+  </section>
+  <aside id="fianco">
+    <div id="linguette" role="tablist">
+      <button type="button" role="tab" id="l-chat" aria-selected="true" aria-controls="p-chat">Chat</button>
+      <button type="button" role="tab" id="l-persone" aria-selected="false" aria-controls="p-persone">Persone</button>
+      <button type="button" role="tab" id="l-segni" aria-selected="false" aria-controls="p-segni">Segnalibri</button>
+    </div>
+    <div id="p-chat" role="tabpanel" aria-labelledby="l-chat"></div>
+    <div id="p-persone" role="tabpanel" aria-labelledby="l-persone" hidden></div>
+    <div id="p-segni" role="tabpanel" aria-labelledby="l-segni" hidden></div>
+  </aside>
+</main>
+<section id="comandi" aria-label="Comandi del replay">
+  <button type="button" id="vai" class="primo" disabled aria-label="Avvia">▶</button>
+  <label class="stretta">Velocità
+    <select id="velocita">
+      <option value="1">1×</option><option value="10">10×</option><option value="30" selected>30×</option>
+      <option value="60">60×</option><option value="300">300×</option>
+    </select>
+  </label>
+  <label class="stretta">Scia
+    <select id="scia">
+      <option value="300">5 min</option><option value="1800" selected>30 min</option><option value="0">tutta</option>
+    </select>
+  </label>
+  <output id="adesso">--:--:--</output>
+  <span class="spazio"></span>
+  <button type="button" id="segna" disabled>⚑ Segna</button>
+  <button type="button" id="salva" disabled>Salva…</button>
+  <a id="kmz" class="bottone" hidden download>KMZ</a>
+  <button type="button" id="verbale" disabled>Verbale</button>
+</section>
+<section id="tempo-scatola" aria-label="Linea del tempo">
+  <canvas id="tempo"></canvas>
+</section>
+<p id="riepilogo"></p>
+
+<dialog id="d-salvati">
+  <h2>Interventi salvati</h2>
+  <p class="piccolo">Il TAK Server cancella posizioni e chat dopo i giorni della conservazione dei dati. Qui resta quello che è stato salvato.</p>
+  <div id="salvati-elenco"></div>
+  <div class="in-fondo"><button type="button" data-chiudi>Chiudi</button></div>
+</dialog>
+<dialog id="d-salva">
+  <h2 id="d-salva-titolo">Salva questo intervento</h2>
+  <label>Nome <input type="text" id="s-nome" maxlength="120" placeholder="Ricerca a Brinzio"></label>
+  <label>Note <textarea id="s-note" maxlength="5000" rows="5"></textarea></label>
+  <p class="piccolo" id="s-cosa"></p>
+  <p class="errore" id="s-errore" hidden></p>
+  <div class="in-fondo"><button type="button" data-chiudi>Annulla</button><button type="button" id="s-conferma" class="primo">Salva</button></div>
+</dialog>
+<dialog id="d-segna">
+  <h2>Segna questo momento</h2>
+  <p class="piccolo" id="g-quando"></p>
+  <label>Che cosa succede <input type="text" id="g-testo" maxlength="200" placeholder="Ritrovamento"></label>
+  <div class="in-fondo"><button type="button" data-chiudi>Annulla</button><button type="button" id="g-conferma" class="primo">Segna</button></div>
+</dialog>
+<script src="/pagina.js"></script>
+</body>
+</html>

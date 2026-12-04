@@ -1,0 +1,46 @@
+name: Prove e rilascio
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Tutte le prove
+        run: python3 -m unittest discover -s prove -p "prova_*.py" -v
+
+  # Su main, se le prove passano e la versione scritta in app/revisione.py non ha ancora una release, la fa:
+  # il pacchetto e il suo SHA256SUMS sono quello che takit-stack scarica.
+  rilascio:
+    needs: prove
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pacchetto e release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          versione=$(sed -n 's/^VERSIONE = "\([0-9][0-9.]*\)"$/\1/p' app/revisione.py)
+          if gh release view "v$versione" >/dev/null 2>&1; then
+            echo "La release v$versione c'e' gia': niente da fare."
+            exit 0
+          fi
+          bash strumenti/pacchetto.sh fuori
+          gh release create "v$versione" fuori/takit-revisione.tar.gz fuori/SHA256SUMS \
+            --target "$GITHUB_SHA" --title "takit-revisione $versione" \
+            --notes "Pacchetto per takit-stack. Impronta: $(cut -d' ' -f1 fuori/SHA256SUMS)"
