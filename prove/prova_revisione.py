@@ -122,8 +122,28 @@ def dati_finti(inizio=INIZIO, fuso=0, seme=7):
     righe.append("INSERT INTO cot_router (uid, cot_type, detail, servertime, event_pt, groups) VALUES ('punto-1', 'b-m-p-s-m', "
                  "'<detail><contact callsign=\"Ritrovamento\"/></detail>', "
                  f"'epoch'::timestamp + interval '{inizio + 5700 + fuso} seconds', {_sql(ewkb(45.8712, 8.8101))}, B'{bit([SQUADRA])}');")
-    righe.append("INSERT INTO cot_router (uid, cot_type, detail, servertime, event_pt, groups) VALUES ('zona-1', 'u-d-f', NULL, "
-                 f"'epoch'::timestamp + interval '{inizio + 900 + fuso} seconds', {_sql(ewkb(45.8650, 8.8000))}, B'{bit([SQUADRA])}');")
+
+    def oggetto(uid, tipo, dopo, lat, lon, dettaglio):
+        righe.append("INSERT INTO cot_router (uid, cot_type, detail, servertime, event_pt, groups) VALUES ("
+                     f"{_sql(uid)}, {_sql(tipo)}, {_sql(dettaglio)}, 'epoch'::timestamp + interval '{inizio + dopo + fuso} seconds', "
+                     f"{_sql(ewkb(lat, lon))}, B'{bit([SQUADRA])}');")
+
+    # le forme disegnate, scritte come le scrive ATAK. La zona viene disegnata e poi allargata: vale l'ultima.
+    def zona(vertici):
+        return ('<detail>' + "".join(f'<link relation="c" point="{la},{lo},0.0"/>' for la, lo in vertici + vertici[:1])
+                + '<strokeColor value="-65536"/><fillColor value="1694433280"/><contact callsign="Zona di ricerca"/></detail>')
+    oggetto("zona-1", "u-d-f", 900, 45.8660, 8.8010, zona([(45.862, 8.796), (45.870, 8.796), (45.870, 8.806)]))
+    oggetto("zona-1", "u-d-f", 3000, 45.8660, 8.8010, zona([(45.862, 8.796), (45.870, 8.796), (45.870, 8.806), (45.862, 8.806)]))
+    oggetto("cerchio-1", "u-d-c-c", 1200, 45.8597, 8.7930,
+            '<detail><shape><ellipse major="300.0" minor="300.0" angle="360"/></shape><strokeColor value="-256"/>'
+            '<contact callsign="Area del campo base"/></detail>')
+    oggetto("linea-1", "u-rb-a", 5200, 45.8480, 8.7800,
+            '<detail><range value="2600.0"/><bearing value="42.0"/><contact callsign="Rotta elicottero"/></detail>')
+    oggetto("percorso-1", "b-m-r", 1500, 45.8597, 8.7930,
+            '<detail><link uid="a" type="b-m-p-w" point="45.8597,8.7930" relation="c"/><link uid="b" type="b-m-p-c" '
+            'point="45.8640,8.7990" relation="c"/><link uid="c" type="b-m-p-w" point="45.8712,8.8101" relation="c"/>'
+            '<link uid="d" relation="p-p" type="a-f-G-U-C"/><contact callsign="Sentiero 1"/></detail>')
+    oggetto("segno-1", "u-d-p", 1600, 45.8700, 8.7900, None)             # senza dettaglio: resta un segnaposto
     messaggi = [(60, "UCL Varese", "Squadre in partenza dal piazzale. Confermate quando siete sul sentiero."),
                 (240, "VARESE 1", "VARESE 1 sul sentiero 1, saliamo verso il Forte."),
                 (300, "VARESE 4", "VARESE 4 in direzione Pizzo, due operatori."),
@@ -256,6 +276,126 @@ class SenzaDatabase(unittest.TestCase):
         self.assertIn("<gx:coord>8.2 45.2 0</gx:coord>", kml)
         self.assertIn("A &lt;1&gt;", kml)
         self.assertEqual(kml.count("<Placemark>"), 3)         # la traccia, l'oggetto, la chat con posizione
+
+    def test_le_forme_disegnate(self):
+        f = revisione.forma
+        chiusa = ('<detail><link relation="c" point="45.1,8.1,0.0"/><link point="45.2, 8.1"/><link point="45.2,8.2"/>'
+                  '<link point="45.1,8.1"/><strokeColor value="-16776961"/><contact callsign="Zona"/></detail>')
+        self.assertEqual(f("u-d-f", chiusa, 45.15, 8.15),
+                         {"tipo": "poligono", "punti": [[45.1, 8.1], [45.2, 8.1], [45.2, 8.2]], "colore": "#0000ff"})
+        aperta = '<detail><link point="45.1,8.1"/><link point="45.2,8.1"/><link point="45.2,8.2"/></detail>'
+        self.assertEqual(f("u-d-f", aperta, 45, 8), {"tipo": "linea", "punti": [[45.1, 8.1], [45.2, 8.1], [45.2, 8.2]]})
+        quattro = aperta.replace("</detail>", '<link point="45.1,8.2"/></detail>')
+        self.assertEqual(f("u-d-r", quattro, 45, 8)["tipo"], "poligono")              # un rettangolo e' sempre chiuso
+        self.assertEqual(f("b-m-r", quattro, 45, 8)["tipo"], "linea")                 # un percorso no
+        cerchio = f("u-d-c-c", '<detail><shape><ellipse major="250" minor="120.5" angle="30"/></shape></detail>', 45, 8)
+        self.assertEqual(cerchio, {"tipo": "cerchio", "raggio": 250.0, "raggio2": 120.5, "angolo": 30.0})
+        linea = f("u-rb-a", '<detail><range value="1000"/><bearing value="90"/></detail>', 45.0, 8.0)
+        self.assertEqual(linea["punti"][0], [45.0, 8.0])
+        self.assertAlmostEqual(linea["punti"][1][1], 8.0 + 1000 / (111195 * math.cos(math.radians(45))), 4)
+        self.assertAlmostEqual(linea["punti"][1][0], 45.0, 3)
+        # quello che non e' una forma resta un segnaposto; i vertici senza senso si saltano; mai piu' di tanti vertici
+        for tipo, dettaglio in (("b-m-p-s-m", '<detail><contact callsign="x"/><link uid="a" relation="p-p"/></detail>'),
+                                ("u-d-f", None), ("u-d-f", '<detail><link point="45.1,8.1"/></detail>'),
+                                ("u-d-f", '<detail><link point="0,0"/><link point="95,8"/><link point="x,y"/></detail>'),
+                                ("u-d-c-c", '<detail><shape><ellipse major="-5" minor="3"/></shape></detail>'),
+                                ("u-d-c-c", '<detail><shape><ellipse minor="3"/></shape></detail>'),
+                                ("u-rb-a", '<detail><range value="1000"/></detail>')):
+            self.assertIsNone(f(tipo, dettaglio, 45, 8), dettaglio)
+        tanti = "<detail>" + "".join(f'<link point="45.{n:05d},8.1"/>' for n in range(1, 3001)) + "</detail>"
+        self.assertEqual(len(f("b-m-r", tanti, 45, 8)["punti"]), revisione.MASSIMO_VERTICI)
+        # il colore e' sempre e solo sei cifre esadecimali: finisce nella pagina e nel file KMZ
+        for valore, atteso in (("-1", "#ffffff"), ("0", "#000000"), ("4294901760", "#ff0000"), ("-16711936", "#00ff00")):
+            self.assertEqual(f("u-d-f", aperta.replace("</detail>", f'<strokeColor value="{valore}"/></detail>'), 45, 8)["colore"], atteso)
+        self.assertNotIn("colore", f("u-d-f", aperta.replace("</detail>", '<strokeColor value="rosso"/></detail>'), 45, 8))
+
+    def test_il_contorno_di_un_cerchio(self):
+        giro = revisione.contorno({"lat": 45.0, "lon": 8.0, "forma": {"tipo": "cerchio", "raggio": 500, "raggio2": 500, "angolo": 0}})
+        self.assertEqual(len(giro), 48)
+        for la, lo in giro:                                   # tutti a 500 metri dal centro, a meno di un metro
+            metri = math.hypot((la - 45.0) * 111195, (lo - 8.0) * 111195 * math.cos(math.radians(45)))
+            self.assertAlmostEqual(metri, 500, delta=1.5)
+        self.assertEqual(revisione.spostato(45.0, 8.0, 0, 77), (45.0, 8.0))
+
+    def test_kmz_con_le_forme(self):
+        dati = self._dati()
+        dati["oggetti"] += [
+            {"uid": "z", "nome": "Zona <A>", "tipo": "u-d-f", "t": INIZIO + 6, "lat": 45.15, "lon": 8.15,
+             "forma": {"tipo": "poligono", "punti": [[45.1, 8.1], [45.2, 8.1], [45.2, 8.2]], "colore": "#ff8000"}},
+            {"uid": "l", "nome": "Linea", "tipo": "b-m-r", "t": INIZIO + 7, "lat": 45.1, "lon": 8.1,
+             "forma": {"tipo": "linea", "punti": [[45.1, 8.1], [45.2, 8.2]]}},
+            {"uid": "c", "nome": "Cerchio", "tipo": "u-d-c-c", "t": INIZIO + 8, "lat": 45.0, "lon": 8.0,
+             "forma": {"tipo": "cerchio", "raggio": 300.0, "raggio2": 300.0, "angolo": 0.0}}]
+        with zipfile.ZipFile(io.BytesIO(revisione.kmz(dati, "Forme"))) as z:
+            kml = z.read("doc.kml").decode("utf-8")
+        import xml.dom.minidom
+        xml.dom.minidom.parseString(kml)
+        self.assertEqual((kml.count("<Polygon>"), kml.count("<LineString>"), kml.count("<Point>")), (2, 1, 2))
+        self.assertIn("<coordinates>8.1,45.1,0 8.1,45.2,0 8.2,45.2,0 8.1,45.1,0</coordinates>", kml)   # chiuso sul primo vertice
+        self.assertIn("<LineStyle><color>ff0080ff</color>", kml)                                         # #ff8000, scritto aabbggrr
+        self.assertIn("Zona &lt;A&gt;", kml)
+
+
+class PattoConLoStack(unittest.TestCase):
+    """Quello che takit-stack legge dalla pagina per sapere come sta (moduli/revisione/servizi/stato.py dello stack:
+    l'ultima parte dell'installazione e il pulsante "Controlla la revisione"). I due programmi stanno in due repository:
+    queste prove fermano una modifica fatta qui che romperebbe il controllo di la'. Cambiare un nome o un tipo di
+    questi dati vuol dire cambiare il patto: si alza il numero nel file FORMATO e si adegua lo stack.
+    Qui il database non c'e' (la parte con il database acceso e' in ConIlDatabase.test_patto_con_il_database_acceso)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cartella = tempfile.mkdtemp(prefix="takit-revisione-patto-")
+        cls.imp = revisione.Impostazioni({"REVISIONE_DB_INDIRIZZO": "127.0.0.1", "REVISIONE_DB_PORTA": str(porta_libera()),
+                                          "REVISIONE_DB_PASSWORD": "x", "REVISIONE_DATI": cls.cartella,
+                                          "REVISIONE_PORTA": str(porta_libera())})
+        revisione.Pagina.log_message = lambda *_: None
+        cls.server = revisione.avvia(cls.imp, "127.0.0.1")
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        shutil.rmtree(cls.cartella, ignore_errors=True)
+
+    def chiedi(self, percorso):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.imp.porta}{percorso}", timeout=30) as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn("application/json", r.headers["Content-Type"])
+            return json.loads(r.read())
+
+    def test_il_patto_e_il_numero_uno(self):
+        with open(os.path.join(RADICE, "FORMATO"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "1\n")
+
+    def test_salute(self):
+        self.assertEqual(self.chiedi("/api/salute"), {"versione": revisione.VERSIONE})
+        self.assertRegex(revisione.VERSIONE, r"^\d{1,3}\.\d{1,3}\.\d{1,3}$")
+
+    def test_stato_con_il_database_che_non_risponde(self):
+        stato = self.chiedi("/api/stato")                     # risponde 200 anche cosi': il motivo e' nella risposta
+        self.assertEqual(stato["versione"], revisione.VERSIONE)
+        self.assertIs(stato["database"], False)
+        self.assertIsInstance(stato["motivo"], str)
+        self.assertTrue(stato["motivo"].strip())
+        self.assertIs(type(stato["salvati"]), int)
+        self.assertIs(type(stato["fuso_del_tak"]), int)
+
+
+def patto_con_il_database_acceso(prova, stato):
+    """I dati di /api/stato che lo stack legge quando va tutto bene."""
+    prova.assertEqual(stato["versione"], revisione.VERSIONE)
+    prova.assertIs(stato["database"], True)
+    prova.assertIsInstance(stato["canali"], list)
+    for c in stato["canali"]:
+        prova.assertIsInstance(c["nome"], str)
+        prova.assertIs(type(c["bit"]), int)
+    for voce in ("primo", "ultimo"):                          # secondi dal 1970, oppure null se non c'e' nessuna posizione
+        prova.assertIn(voce, stato)
+        prova.assertTrue(stato[voce] is None or type(stato[voce]) is int, voce)
+    prova.assertIs(type(stato["salvati"]), int)
+    prova.assertIs(type(stato["fuso_del_tak"]), int)
 
 
 class Pacchetto(unittest.TestCase):
@@ -408,8 +548,19 @@ class ConIlDatabase(unittest.TestCase):
         self.assertAlmostEqual(primo[1], 45.8597, 2)
         self.assertEqual(primo[3], 900)
         self.assertEqual(d["conti"]["senza_posizione"], 1)
-        self.assertEqual([(o["nome"], o["tipo"], o["t"]) for o in d["oggetti"]],
-                         [("zona-1", "u-d-f", INIZIO + 900), ("Ritrovamento", "b-m-p-s-m", INIZIO + 5700)])
+        self.assertEqual([(o["nome"], o["tipo"], o["t"], o.get("forma", {}).get("tipo")) for o in d["oggetti"]],
+                         [("Zona di ricerca", "u-d-f", INIZIO + 900, "poligono"),
+                          ("Area del campo base", "u-d-c-c", INIZIO + 1200, "cerchio"),
+                          ("Sentiero 1", "b-m-r", INIZIO + 1500, "linea"), ("segno-1", "u-d-p", INIZIO + 1600, None),
+                          ("Rotta elicottero", "u-rb-a", INIZIO + 5200, "linea"),
+                          ("Ritrovamento", "b-m-p-s-m", INIZIO + 5700, None)])
+        forme = {o["uid"]: o["forma"] for o in d["oggetti"] if "forma" in o}
+        self.assertEqual(forme["zona-1"], {"tipo": "poligono", "colore": "#ff0000",        # l'ultima versione: quattro vertici
+                                           "punti": [[45.862, 8.796], [45.87, 8.796], [45.87, 8.806], [45.862, 8.806]]})
+        self.assertEqual(forme["cerchio-1"], {"tipo": "cerchio", "raggio": 300.0, "raggio2": 300.0, "angolo": 0.0, "colore": "#ffff00"})
+        self.assertEqual(len(forme["percorso-1"]["punti"]), 3)
+        self.assertEqual(forme["linea-1"]["punti"][0], [45.848, 8.78])
+        self.assertEqual((d["conti"]["oggetti"], d["conti"]["forme"]), (6, 4))
         self.assertEqual(len(d["chat"]), 12)
         self.assertEqual(d["chat"][0]["t"], INIZIO + 60)
         self.assertEqual(d["chat"][8]["testo"][:7], "Trovato")
@@ -478,6 +629,19 @@ class ConIlDatabase(unittest.TestCase):
         self.assertTrue(stato["database"])
         self.assertEqual(stato["primo"], INIZIO)
         self.assertIn({"nome": "Squadra", "bit": 2}, stato["canali"])
+
+    def test_patto_con_il_database_acceso(self):
+        codice, stato, _ = self.chiedi("/api/stato")
+        self.assertEqual(codice, 200)
+        patto_con_il_database_acceso(self, stato)
+        self.assertIs(type(stato["primo"]), int)
+        self.db.psql("CREATE TABLE da_parte_patto AS SELECT * FROM cot_router; DELETE FROM cot_router;")
+        try:                                                  # senza nessuna posizione: null, non un errore
+            vuoto = self.chiedi("/api/stato")[1]
+        finally:
+            self.db.psql("INSERT INTO cot_router SELECT * FROM da_parte_patto; DROP TABLE da_parte_patto;")
+        patto_con_il_database_acceso(self, vuoto)
+        self.assertEqual((vuoto["primo"], vuoto["ultimo"]), (None, None))
 
     def test_finestra_dalla_pagina(self):
         codice, d, _ = self.chiedi(f"/api/finestra?da={INIZIO}&a={INIZIO + 9000}&canali=5")

@@ -1,10 +1,15 @@
 /* Revisione degli interventi: mappa, linea del tempo e chat che scorrono insieme.
-   Niente librerie: la mappa e' disegnata qui (tessere di una carta di fondo, scie, posizioni).
+   Niente librerie: la mappa e' disegnata qui (tessere di una carta di fondo, scie, posizioni, forme disegnate).
    Regola dello stack: un testo arrivato dal server non diventa mai codice della pagina (solo textContent). */
 "use strict";
 
 const FUSO = "Europe/Rome";
-const COLORI = ["#4fc3f7", "#ffb74d", "#81c784", "#f06292", "#ba68c8", "#fff176", "#4db6ac", "#ff8a65", "#9fa8da", "#a1887f", "#e6ee9c", "#90a4ae"];
+// I colori del marchio takit per quello che si disegna (il resto e' in pagina.css).
+const K = { scuro: "#0F1216", ardesia: "#14181D", pannello: "#1E242B", griglia: "#20262D", neve: "#F2F4F6", grigio: "#A9B4C0",
+  spento: "#5A646F", segnale: "#FF7A1A", segnaleSpento: "#7A4420", attenzione: "#FFC02E", cielo: "#5BA8E6" };
+// Le scie: dodici colori che si distinguono sul fondo scuro. L'arancio e il giallo del marchio restano fuori: sono dei
+// comandi, delle chat e degli oggetti messi sulla mappa.
+const COLORI = ["#5BA8E6", "#7BD389", "#E879B9", "#B79CF2", "#4FD1C5", "#F2D35B", "#F28B66", "#9FB4F5", "#C9A27A", "#D6E685", "#8FA3B0", "#F26B8A"];
 const BUCO = 180;            // secondi senza posizioni oltre i quali uno non e' piu' "sulla mappa": il minimo.
                              // Per chi manda di rado (una radio LoRa, un campo base) vale tre volte il suo ritmo: tr.buco
 const CARTE = [
@@ -137,7 +142,7 @@ function doveA(tr, t) {                      // posizione di uno all'istante t: 
 function disegnaMappa() {
   const [c, larga, alta] = misura(M.tela);
   M.larga = larga; M.alta = alta;
-  c.fillStyle = "#0a1218"; c.fillRect(0, 0, larga, alta);
+  c.fillStyle = K.scuro; c.fillRect(0, 0, larga, alta);
   const z = Math.min(M.z, CARTE[S.carta].massimo), scala = Math.pow(2, M.z - z);
   const cx = xDi(M.lon, z), cy = yDi(M.lat, z), lato = 256 * scala;
   const x0 = Math.floor((cx - larga / 2 / scala) / 256), x1 = Math.floor((cx + larga / 2 / scala) / 256);
@@ -146,19 +151,20 @@ function disegnaMappa() {
     const px = (x * 256 - cx) * scala + larga / 2, py = (y * 256 - cy) * scala + alta / 2;
     const t = tessera(z, x, y);
     if (t) c.drawImage(t, px, py, lato + 0.5, lato + 0.5);
-    else { c.strokeStyle = "#16262f"; c.strokeRect(px, py, lato, lato); }
+    else { c.strokeStyle = K.griglia; c.strokeRect(px, py, lato, lato); }
   }
-  if (CARTE[S.carta].indirizzo) { c.fillStyle = "rgba(8,16,22,.28)"; c.fillRect(0, 0, larga, alta); }
+  if (CARTE[S.carta].indirizzo) { c.fillStyle = "rgba(15,18,22,.28)"; c.fillRect(0, 0, larga, alta); }
   if (!S.dati) return;
-  // oggetti messi sulla mappa, da quando compaiono
+  // oggetti messi sulla mappa, da quando compaiono: le forme disegnate (zone, linee, cerchi, percorsi) e i segnaposti
   c.font = "600 12px system-ui, sans-serif"; c.textBaseline = "middle";
   for (const o of S.dati.oggetti) {
     if (o.t > S.t) continue;
     const [x, y] = sulloSchermo(o.lat, o.lon);
+    if (o.forma) { disegnaForma(c, o, x, y); continue; }
     if (x < -50 || y < -50 || x > larga + 50 || y > alta + 50) continue;
-    c.fillStyle = "#ffb74d"; c.strokeStyle = "#06202c"; c.lineWidth = 2;
+    c.fillStyle = K.attenzione; c.strokeStyle = K.ardesia; c.lineWidth = 2;
     c.beginPath(); c.rect(x - 5, y - 5, 10, 10); c.fill(); c.stroke();
-    etichetta(c, o.nome, x + 9, y, "#ffb74d");
+    etichetta(c, o.nome, x + 9, y, K.attenzione);
   }
   // scie e posizioni
   const chiParla = new Set();
@@ -183,26 +189,59 @@ function disegnaMappa() {
     if (!qui.vecchio) c.lineTo(x, y);
     c.stroke(); c.globalAlpha = 1;
     const perso = qui.vecchio > tr.buco;
-    if (chiParla.has(tr.nome)) { c.strokeStyle = "#fff"; c.lineWidth = 2; c.beginPath(); c.arc(x, y, 13, 0, 7); c.stroke(); }
+    if (chiParla.has(tr.nome)) { c.strokeStyle = K.neve; c.lineWidth = 2; c.beginPath(); c.arc(x, y, 13, 0, 7); c.stroke(); }
     c.beginPath(); c.arc(x, y, scelto ? 8 : 6, 0, 7);
-    c.lineWidth = 2; c.strokeStyle = perso ? tr.colore : "#06202c"; c.fillStyle = perso ? "#0a1218" : tr.colore;
+    c.lineWidth = 2; c.strokeStyle = perso ? tr.colore : K.ardesia; c.fillStyle = perso ? K.scuro : tr.colore;
     c.fill(); c.stroke();
-    etichetta(c, tr.nome + (perso ? " (ultima " + oraBreve(S.t - qui.vecchio) + ")" : ""), x + 11, y, perso ? "#8ea3b0" : "#e6eef3");
+    etichetta(c, tr.nome + (perso ? " (ultima " + oraBreve(S.t - qui.vecchio) + ")" : ""), x + 11, y, perso ? K.grigio : K.neve);
     M.bersagli.push([x, y, tr.uid]);
   }
 }
 function etichetta(c, testo, x, y, colore) {
-  c.lineWidth = 3; c.strokeStyle = "rgba(6,16,22,.9)"; c.strokeText(testo, x, y);
+  c.lineWidth = 3; c.strokeStyle = "rgba(15,18,22,.9)"; c.strokeText(testo, x, y);
   c.fillStyle = colore; c.fillText(testo, x, y);
+}
+// Una forma disegnata da qualcuno sulla mappa: linea, zona (poligono) o cerchio, nel suo colore se ne ha uno.
+function disegnaForma(c, o, x, y) {
+  const f = o.forma, colore = /^#[0-9a-f]{6}$/i.test(f.colore || "") ? f.colore : K.attenzione;
+  const chiaro = parseInt(colore.slice(1, 3), 16) * 0.3 + parseInt(colore.slice(3, 5), 16) * 0.6 + parseInt(colore.slice(5, 7), 16) * 0.1;
+  let ex = x, ey = y;                                     // dove va il nome: al centro, sopra un cerchio, all'inizio di una linea
+  c.strokeStyle = colore; c.fillStyle = colore; c.lineWidth = 2.5; c.lineJoin = "round";
+  c.beginPath();
+  if (f.tipo === "cerchio") {
+    const perMetro = mondo(M.z) / (40075016.686 * Math.cos(o.lat * Math.PI / 180));
+    const rx = Math.max(2, f.raggio * perMetro), ry = Math.max(2, (f.raggio2 || f.raggio) * perMetro);
+    c.ellipse(x, y, rx, ry, ((f.angolo || 0) - 90) * Math.PI / 180, 0, 2 * Math.PI);
+    ey = y - Math.max(rx, ry) - 9;                        // il nome sopra il cerchio: al centro c'e' spesso qualcuno
+  } else {
+    f.punti.forEach((p, i) => { const [px, py] = sulloSchermo(p[0], p[1]); if (i) c.lineTo(px, py); else { c.moveTo(px, py); if (f.tipo === "linea") { ex = px; ey = py; } } });
+    if (f.tipo === "poligono") c.closePath();
+  }
+  if (f.tipo !== "linea") { c.globalAlpha = 0.13; c.fill(); c.globalAlpha = 1; }
+  c.stroke();
+  etichetta(c, o.nome, f.tipo === "linea" ? ex + 8 : ex - c.measureText(o.nome).width / 2, ey, chiaro < 70 ? K.neve : colore);
+}
+function nomeDellaForma(f) {
+  if (f.tipo === "cerchio") return "cerchio, raggio " + Math.round(f.raggio) + " m";
+  return (f.tipo === "poligono" ? "zona, " + f.punti.length + " vertici" : "linea, " + f.punti.length + " punti");
 }
 function inquadra() {
   if (!S.dati) return;
   let a = 90, b = -90, c = 180, d = -180, n = 0;
+  const allarga = (lat, lon) => { a = Math.min(a, lat); b = Math.max(b, lat); c = Math.min(c, lon); d = Math.max(d, lon); n++; };
   for (const tr of S.dati.tracce) {
     if (S.nascosti.has(tr.uid)) continue;
-    for (const p of tr.punti) { a = Math.min(a, p[1]); b = Math.max(b, p[1]); c = Math.min(c, p[2]); d = Math.max(d, p[2]); n++; }
+    for (const p of tr.punti) allarga(p[1], p[2]);
   }
-  for (const o of S.dati.oggetti) { a = Math.min(a, o.lat); b = Math.max(b, o.lat); c = Math.min(c, o.lon); d = Math.max(d, o.lon); n++; }
+  for (const o of S.dati.oggetti) {
+    allarga(o.lat, o.lon);
+    const f = o.forma;
+    if (f && f.punti) for (const p of f.punti) allarga(p[0], p[1]);
+    if (f && f.raggio) {
+      const g = f.raggio / 111320, gl = g / Math.max(0.1, Math.cos(o.lat * Math.PI / 180));
+      allarga(o.lat + g, o.lon + gl); allarga(o.lat - g, o.lon - gl);
+    }
+  }
   if (!n) return;
   M.lat = (a + b) / 2; M.lon = (c + d) / 2;
   const r = M.tela.getBoundingClientRect();
@@ -263,79 +302,133 @@ $("carta").addEventListener("click", () => { S.carta = (S.carta + 1) % CARTE.len
 function scriviFonte() { $("mappa-fonte").textContent = CARTE[S.carta].fonte; $("carta").title = "Carta di fondo: " + CARTE[S.carta].nome + " (premi per cambiare)"; }
 
 // --- la linea del tempo ----------------------------------------------------------------------------------------
-const T = { tela: $("tempo"), margine: 150, riga: 22, cima: 44, larga: 0, righe: [], trascina: false };
-function xDelTempo(t) { return T.margine + (t - S.dati.da) / (S.dati.a - S.dati.da) * (T.larga - T.margine - 10); }
-function tempoDaX(x) {
-  const k = (x - T.margine) / (T.larga - T.margine - 10);
-  return S.dati.da + Math.max(0, Math.min(1, k)) * (S.dati.a - S.dati.da);
+// Si puo' ingrandire: T.v0 e T.v1 sono l'inizio e la fine del pezzo che si vede. La striscia in cima e' tutta la
+// finestra caricata, con dentro il pezzo in vista: quando e' ingrandita, trascinandola ci si sposta.
+const T = { tela: $("tempo"), margine: 150, riga: 22, su: 14, cima: 58, larga: 0, righe: [], trascina: null, v0: 0, v1: 1 };
+const MINIMO_IN_VISTA = 120;                   // secondi: piu' di cosi' non si ingrandisce
+const largoUtile = () => Math.max(1, T.larga - T.margine - 10);
+function xDelTempo(t) { return T.margine + (t - T.v0) / (T.v1 - T.v0) * largoUtile(); }
+function tempoDaX(x) { return T.v0 + Math.max(0, Math.min(1, (x - T.margine) / largoUtile())) * (T.v1 - T.v0); }
+function xNellaStriscia(t) { return T.margine + (t - S.dati.da) / (S.dati.a - S.dati.da) * largoUtile(); }
+function durataAmmessa(durata) {
+  const tutto = S.dati.a - S.dati.da;
+  return Math.max(Math.min(MINIMO_IN_VISTA, tutto), Math.min(tutto, durata));
 }
+function vista(v0, durata) {                   // mette in vista `durata` secondi da v0, senza uscire dalla finestra
+  const tutto = S.dati.a - S.dati.da;
+  durata = durataAmmessa(durata);
+  T.v0 = Math.max(S.dati.da, Math.min(S.dati.a - durata, v0)); T.v1 = T.v0 + durata;
+  $("t-meno").disabled = $("t-tutto").disabled = durata >= tutto - 0.5;
+  $("t-piu").disabled = durata <= Math.min(MINIMO_IN_VISTA, tutto) + 0.5;
+  ridisegna();
+}
+function ingrandisci(quanto, attorno) {        // quanto > 1 ingrandisce; `attorno`: l'istante che resta dov'e'
+  if (!S.dati) return;
+  const d = T.v1 - T.v0, nuova = durataAmmessa(d / quanto);
+  if (attorno === undefined) attorno = S.t >= T.v0 && S.t <= T.v1 ? S.t : T.v0 + d / 2;
+  vista(attorno - (attorno - T.v0) / d * nuova, nuova);
+}
+function tieniInVista() {                      // il cursore e' finito fuori dal pezzo in vista: lo si rimette al centro
+  const d = T.v1 - T.v0;
+  if (S.t < T.v0 || S.t > T.v1) vista(S.t - d / 2, d);
+}
+function durataInParole(d) { return d < 3600 ? Math.max(1, Math.round(d / 60)) + " min" : (d / 3600).toFixed(1).replace(".", ",") + " h"; }
 function disegnaTempo() {
   T.margine = window.innerWidth < 900 ? 96 : 150;
   T.righe = S.dati ? S.dati.tracce : [];
   T.tela.style.height = (T.cima + Math.max(1, T.righe.length) * T.riga + 8) + "px";
   const [c, larga, alta] = misura(T.tela);
   T.larga = larga;
-  c.fillStyle = "#0a1218"; c.fillRect(0, 0, larga, alta);
+  c.fillStyle = K.scuro; c.fillRect(0, 0, larga, alta);
   if (!S.dati) return;
-  const durata = S.dati.a - S.dati.da;
-  // il righello: una tacca "tonda" ogni tanto
-  const passi = [60, 300, 600, 900, 1800, 3600, 7200, 14400, 21600];
+  const su = T.su, durata = T.v1 - T.v0, ingrandita = durata < S.dati.a - S.dati.da - 0.5;
+  c.font = "11px system-ui, sans-serif"; c.textBaseline = "middle"; c.textAlign = "left";
+  // la striscia d'insieme: tutta la finestra, il pezzo in vista, il cursore
+  c.fillStyle = K.grigio; c.fillText(ingrandita ? "In vista " + durataInParole(durata) : "Tutta la finestra", 8, 7);
+  c.fillStyle = K.griglia; c.fillRect(T.margine, 4, largoUtile(), 6);
+  const sx = xNellaStriscia(T.v0);
+  c.fillStyle = ingrandita ? K.segnale : K.spento; c.fillRect(sx, 3, Math.max(6, xNellaStriscia(T.v1) - sx), 8);
+  c.fillStyle = K.neve; c.fillRect(xNellaStriscia(S.t) - 1, 1, 2, 12);
+  // il righello: una tacca "tonda" ogni tanto, con i secondi quando si e' ingranditi molto
+  const passi = [10, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600];
   const passo = passi.find((p) => durata / p * 62 < larga - T.margine) || 43200;
-  c.font = "11px system-ui, sans-serif"; c.textBaseline = "middle"; c.textAlign = "center";
-  const primoGiro = Math.ceil(S.dati.da / passo) * passo;
-  for (let t = primoGiro; t <= S.dati.a; t += passo) {
+  c.textAlign = "center";
+  for (let t = Math.ceil(T.v0 / passo) * passo; t <= T.v1; t += passo) {
     const x = xDelTempo(t);
-    c.strokeStyle = "#1c2f3b"; c.beginPath(); c.moveTo(x + 0.5, 18); c.lineTo(x + 0.5, alta); c.stroke();
-    c.fillStyle = "#8ea3b0"; c.fillText(oraBreve(t), x, 9);
+    c.strokeStyle = K.griglia; c.beginPath(); c.moveTo(x + 0.5, su + 18); c.lineTo(x + 0.5, alta); c.stroke();
+    c.fillStyle = K.grigio; c.fillText(passo < 60 ? ora(t) : oraBreve(t), x, su + 9);
   }
   c.textAlign = "left";
-  // la riga delle chat
-  c.fillStyle = "#8ea3b0"; c.fillText("Chat", 8, 31);
-  for (const m of S.dati.chat) {
-    const x = xDelTempo(m.t);
-    c.fillStyle = m.t <= S.t ? "#ffb74d" : "#7a5a2a";
-    c.beginPath(); c.moveTo(x, 24); c.lineTo(x + 5, 31); c.lineTo(x, 38); c.lineTo(x - 5, 31); c.closePath(); c.fill();
-  }
-  // una riga per ognuno: una barra dove ci sono posizioni, vuoto dove mancano
+  c.fillStyle = K.grigio; c.fillText("Chat", 8, su + 31);
+  // i nomi, a sinistra
   T.righe.forEach((tr, i) => {
-    const y = T.cima + i * T.riga, nascosto = S.nascosti.has(tr.uid);
-    if (S.scelto === tr.uid) { c.fillStyle = "#14232e"; c.fillRect(0, y, larga, T.riga); }
-    c.fillStyle = nascosto ? "#4a5b66" : "#e6eef3"; c.font = (S.scelto === tr.uid ? "600 " : "") + "12px system-ui, sans-serif";
+    const y = T.cima + i * T.riga;
+    if (S.scelto === tr.uid) { c.fillStyle = K.pannello; c.fillRect(0, y, larga, T.riga); }
+    c.fillStyle = S.nascosti.has(tr.uid) ? K.spento : K.neve; c.font = (S.scelto === tr.uid ? "600 " : "") + "12px system-ui, sans-serif";
     let nome = tr.nome;
     while (nome.length > 3 && c.measureText(nome).width > T.margine - 14) nome = nome.slice(0, -2) + "…";
     c.fillText(nome, 8, y + T.riga / 2);
-    c.fillStyle = nascosto ? "#33424c" : tr.colore; c.globalAlpha = nascosto ? 1 : 0.9;
+  });
+  // quello che scorre con il tempo si disegna solo nella sua parte: ingrandendo, non finisce sopra i nomi
+  c.save(); c.beginPath(); c.rect(T.margine - 7, su, larga - T.margine + 7, alta - su); c.clip();
+  for (const m of S.dati.chat) {                 // la riga delle chat
+    if (m.t < T.v0 - durata * 0.02 || m.t > T.v1 + durata * 0.02) continue;
+    const x = xDelTempo(m.t);
+    c.fillStyle = m.t <= S.t ? K.segnale : K.segnaleSpento;
+    c.beginPath(); c.moveTo(x, su + 24); c.lineTo(x + 5, su + 31); c.lineTo(x, su + 38); c.lineTo(x - 5, su + 31); c.closePath(); c.fill();
+  }
+  T.righe.forEach((tr, i) => {                   // una riga per ognuno: una barra dove ci sono posizioni, vuoto dove mancano
+    const y = T.cima + i * T.riga, nascosto = S.nascosti.has(tr.uid);
+    c.fillStyle = nascosto ? "#3A424C" : tr.colore; c.globalAlpha = nascosto ? 1 : 0.9;
     for (const [da, a] of tr.tratti) {
+      if (a < T.v0 || da > T.v1) continue;
       const x = xDelTempo(da);
       c.fillRect(x, y + 6, Math.max(2, xDelTempo(a) - x), T.riga - 12);
     }
     c.globalAlpha = 1;
   });
-  // i segnalibri e il cursore
-  for (const g of S.segni) {
+  for (const g of S.segni) {                     // i segnalibri
     const x = xDelTempo(g.t);
-    c.strokeStyle = "#f06292"; c.setLineDash([4, 3]); c.beginPath(); c.moveTo(x + 0.5, 16); c.lineTo(x + 0.5, alta); c.stroke(); c.setLineDash([]);
-    c.fillStyle = "#f06292"; c.beginPath(); c.moveTo(x, 14); c.lineTo(x + 9, 18); c.lineTo(x, 22); c.closePath(); c.fill();
+    c.strokeStyle = K.cielo; c.setLineDash([4, 3]); c.beginPath(); c.moveTo(x + 0.5, su + 16); c.lineTo(x + 0.5, alta); c.stroke(); c.setLineDash([]);
+    c.fillStyle = K.cielo; c.beginPath(); c.moveTo(x, su + 14); c.lineTo(x + 9, su + 18); c.lineTo(x, su + 22); c.closePath(); c.fill();
   }
-  const x = xDelTempo(S.t);
-  c.strokeStyle = "#fff"; c.lineWidth = 1.5; c.beginPath(); c.moveTo(x, 14); c.lineTo(x, alta); c.stroke(); c.lineWidth = 1;
-  c.fillStyle = "#fff"; c.beginPath(); c.moveTo(x - 6, 14); c.lineTo(x + 6, 14); c.lineTo(x, 22); c.closePath(); c.fill();
+  const x = xDelTempo(S.t);                      // il cursore
+  c.strokeStyle = K.neve; c.lineWidth = 1.5; c.beginPath(); c.moveTo(x, su + 14); c.lineTo(x, alta); c.stroke(); c.lineWidth = 1;
+  c.fillStyle = K.neve; c.beginPath(); c.moveTo(x - 6, su + 14); c.lineTo(x + 6, su + 14); c.lineTo(x, su + 22); c.closePath(); c.fill();
+  c.restore();
 }
-function cerca(e) {
+function conLaStriscia(x) {                      // sposta il pezzo in vista: il suo centro va dove si tocca la striscia
+  const d = T.v1 - T.v0, k = Math.max(0, Math.min(1, (x - T.margine) / largoUtile()));
+  vista(S.dati.da + k * (S.dati.a - S.dati.da) - d / 2, d);
+}
+T.tela.addEventListener("pointerdown", (e) => {
   if (!S.dati) return;
   const [x, y] = posto(e, T.tela);
-  if (x < T.margine - 4 && e.type === "pointerdown") {        // un tocco sul nome: sceglilo
+  if (x < T.margine - 4) {                       // un tocco sul nome: sceglilo
     const i = Math.floor((y - T.cima) / T.riga);
-    if (T.righe[i]) scegli(T.righe[i].uid === S.scelto ? null : T.righe[i].uid);
-    return false;
+    if (y >= T.cima && T.righe[i]) scegli(T.righe[i].uid === S.scelto ? null : T.righe[i].uid);
+    return;
   }
-  vaiA(tempoDaX(x));
-  return true;
-}
-T.tela.addEventListener("pointerdown", (e) => { if (cerca(e)) { T.trascina = true; T.tela.setPointerCapture(e.pointerId); } });
-T.tela.addEventListener("pointermove", (e) => { if (T.trascina) cerca(e); });
-T.tela.addEventListener("pointerup", () => { T.trascina = false; });
-T.tela.addEventListener("pointercancel", () => { T.trascina = false; });
+  if (y < T.su && T.v1 - T.v0 < S.dati.a - S.dati.da - 0.5) { T.trascina = "vista"; conLaStriscia(x); }
+  else { T.trascina = "cursore"; vaiA(tempoDaX(x)); }
+  T.tela.setPointerCapture(e.pointerId);
+});
+T.tela.addEventListener("pointermove", (e) => {
+  if (!T.trascina) return;
+  const [x] = posto(e, T.tela);
+  if (T.trascina === "vista") conLaStriscia(x); else vaiA(tempoDaX(x));
+});
+T.tela.addEventListener("pointerup", () => { T.trascina = null; });
+T.tela.addEventListener("pointercancel", () => { T.trascina = null; });
+T.tela.addEventListener("wheel", (e) => {        // Ctrl + rotella: ingrandisce; Maiusc + rotella, o di lato: scorre
+  if (!S.dati) return;
+  const d = T.v1 - T.v0;
+  if (e.ctrlKey || e.metaKey) { e.preventDefault(); ingrandisci(e.deltaY < 0 ? 1.5 : 1 / 1.5, tempoDaX(posto(e, T.tela)[0])); }
+  else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) { e.preventDefault(); vista(T.v0 + (e.deltaX || e.deltaY) / largoUtile() * d, d); }
+}, { passive: false });
+$("t-piu").addEventListener("click", () => ingrandisci(2));
+$("t-meno").addEventListener("click", () => ingrandisci(0.5));
+$("t-tutto").addEventListener("click", () => { if (S.dati) vista(S.dati.da, S.dati.a - S.dati.da); });
 
 // --- il replay -----------------------------------------------------------------------------------------------
 let inAttesa = false, ultimoGiro = 0;
@@ -345,9 +438,12 @@ function ridisegna() {
   requestAnimationFrame((adesso) => {
     inAttesa = false;
     if (S.va && S.dati) {
-      const passato = Math.min(0.25, (adesso - ultimoGiro) / 1000);
+      const passato = Math.min(0.25, (adesso - ultimoGiro) / 1000), prima = S.t;
       S.t += passato * S.velocita;
       if (S.t >= S.dati.a) { S.t = S.dati.a; avvia(false); }
+      // linea del tempo ingrandita: quando il cursore arriva in fondo al pezzo in vista, si volta pagina
+      const d = T.v1 - T.v0, soglia = T.v0 + d * 0.94;
+      if (prima <= soglia && S.t > soglia && T.v1 < S.dati.a - 0.5) { T.v0 = Math.min(S.dati.a - d, S.t - d * 0.06); T.v1 = T.v0 + d; }
     }
     ultimoGiro = adesso;
     disegnaMappa(); disegnaTempo(); aggiornaOrario();
@@ -361,13 +457,14 @@ function aggiornaOrario() {
 function avvia(si) {
   if (!S.dati) return;
   if (si && S.t >= S.dati.a - 0.5) S.t = S.dati.da;
+  if (si) tieniInVista();
   S.va = si;
   $("vai").textContent = si ? "❚❚" : "▶";
   $("vai").setAttribute("aria-label", si ? "Pausa" : "Avvia");
   ultimoGiro = performance.now();
   ridisegna();
 }
-function vaiA(t) { if (!S.dati) return; S.t = Math.max(S.dati.da, Math.min(S.dati.a, t)); ridisegna(); }
+function vaiA(t) { if (!S.dati) return; S.t = Math.max(S.dati.da, Math.min(S.dati.a, t)); tieniInVista(); ridisegna(); }
 function scegli(uid) {
   S.scelto = uid;
   for (const riga of $("p-persone").querySelectorAll(".persona")) riga.classList.toggle("scelta", riga.dataset.uid === uid);
@@ -381,6 +478,9 @@ document.addEventListener("keydown", (e) => {
   if (e.key === " ") { e.preventDefault(); avvia(!S.va); }
   else if (e.key === "ArrowRight") vaiA(S.t + 30);
   else if (e.key === "ArrowLeft") vaiA(S.t - 30);
+  else if (e.key === "+" || e.key === "=") ingrandisci(2);
+  else if (e.key === "-") ingrandisci(0.5);
+  else if (e.key === "0") vista(S.dati.da, S.dati.a - S.dati.da);
 });
 window.addEventListener("resize", ridisegna);
 
@@ -477,6 +577,7 @@ function mostra(dati, salvato) {
   });
   S.dati = dati; S.salvato = salvato || null; S.segni = salvato ? (salvato.segnalibri || []).slice() : [];
   S.nascosti.clear(); S.scelto = null; S.t = dati.da; S.va = false;
+  vista(dati.da, dati.a - dati.da);
   $("mappa-vuota").hidden = true;
   for (const id of ["vai", "segna", "salva", "verbale"]) $(id).disabled = false;
   $("salva").textContent = salvato ? "Nome e note…" : "Salva…";
@@ -485,7 +586,8 @@ function mostra(dati, salvato) {
   k.href = salvato ? "/api/interventi/" + salvato.id + ".kmz" : "/api/finestra.kmz?da=" + dati.da + "&a=" + dati.a + "&canali=" + [...S.canaliScelti].join(",");
   const c = dati.conti || {};
   $("riepilogo").textContent = (salvato ? "Intervento salvato: " + salvato.nome + " · " : "") + giorno(dati.da) + " " + oraBreve(dati.da) + "–" + oraBreve(dati.a) +
-    " · " + dati.tracce.length + " sulla mappa · " + (c.punti || 0) + " posizioni · " + dati.chat.length + " messaggi · canali: " +
+    " · " + dati.tracce.length + (dati.tracce.length === 1 ? " nominativo" : " nominativi") + " · " + (c.punti || 0) + " posizioni · " + dati.chat.length + " messaggi" +
+    (dati.oggetti.length ? " · " + dati.oggetti.length + (dati.oggetti.length === 1 ? " oggetto" : " oggetti") + " messi sulla mappa" : "") + " · canali: " +
     ((dati.canali || []).join(", ") || "tutti") + (dati.troncato ? " · ATTENZIONE: troppi dati, la finestra è stata troncata: scegline una più corta" : "");
   riempiChat(); riempiPersone(); riempiSegni(); avvia(false); inquadra();
   if (!dati.tracce.length && !dati.chat.length) avvisa("In questa finestra il TAK Server non ha né posizioni né chat. Se l'intervento è più vecchio della conservazione dei dati, non c'è più.");
@@ -550,7 +652,7 @@ async function apriSalvati() {
     scatola.append(el("div", { classe: "salvato" }, [
       el("strong", { testo: s.nome }),
       el("small", { testo: giorno(s.da) + " " + oraBreve(s.da) + "–" + oraBreve(s.a) + " · canali: " + ((s.canali || []).join(", ") || "tutti") }),
-      el("small", { testo: "Salvato da " + s.salvato_da + " il " + giorno(s.salvato_il) + " · " + ((s.conti || {}).tracce || 0) + " sulla mappa, " + ((s.conti || {}).chat || 0) + " messaggi" }),
+      el("small", { testo: "Salvato da " + s.salvato_da + " il " + giorno(s.salvato_il) + " · " + ((s.conti || {}).tracce || 0) + " nominativi, " + ((s.conti || {}).chat || 0) + " messaggi" }),
       riga]));
   }
 }
@@ -606,7 +708,7 @@ $("verbale").addEventListener("click", () => {
     const buchi = tr.tratti.slice(1).map((x, i) => oraBreve(tr.tratti[i][1]) + "–" + oraBreve(x[0])).join(", ") || "nessuno";
     r.push("| " + tr.nome.replace(/\|/g, "/") + " | " + ora(tr.punti[0][0]) + " | " + ora(tr.punti[tr.punti.length - 1][0]) + " | " + tr.km.toFixed(1) + " km | " + buchi + " |");
   }
-  if (d.oggetti.length) { r.push("", "## Oggetti messi sulla mappa", ""); for (const o of d.oggetti) r.push("- " + ora(o.t) + " " + o.nome + " (" + o.lat.toFixed(5) + ", " + o.lon.toFixed(5) + ")"); }
+  if (d.oggetti.length) { r.push("", "## Oggetti messi sulla mappa", ""); for (const o of d.oggetti) r.push("- " + ora(o.t) + " " + o.nome + (o.forma ? " [" + nomeDellaForma(o.forma) + "]" : "") + " (" + o.lat.toFixed(5) + ", " + o.lon.toFixed(5) + ")"); }
   if (S.segni.length) { r.push("", "## Momenti segnati", ""); for (const g of S.segni) r.push("- " + ora(g.t) + " " + (g.testo || "")); }
   r.push("", "## Chat", "");
   if (!d.chat.length) r.push("Nessun messaggio.");

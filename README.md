@@ -11,6 +11,10 @@ controlla e lo accende. Qui c'è solo il programma; l'installazione sta nello st
 - Scelta di giorno, orario e canali.
 - Mappa con le scie, una riga per nominativo sulla linea del tempo (con i tratti senza posizioni), chat che scorrono
   insieme al replay.
+- Le forme disegnate sulla mappa (zone, rettangoli, cerchi, linee, percorsi) compaiono nel momento in cui sono state
+  messe, con il loro colore. Di una forma cambiata più volte si vede l'ultima versione.
+- La linea del tempo si ingrandisce (pulsanti − e +, oppure Ctrl e rotella) fino a due minuti: la striscia in cima
+  mostra dove si è, e trascinandola ci si sposta. Durante il replay la vista segue il cursore.
 - Segnalibri sui momenti importanti.
 - "Salva questo intervento": una copia della finestra di tempo, che resta anche dopo che il TAK Server ha cancellato
   i dati (conservazione dei dati).
@@ -35,6 +39,19 @@ Impostazioni, tutte da variabili: `REVISIONE_DB_INDIRIZZO`, `REVISIONE_DB_PORTA`
 
 La pagina non ha un login suo: va messa dietro a un login (nello stack: Authentik, solo amministratori).
 
+## Patto con lo stack
+
+Lo stack non guarda dentro il programma: per sapere come sta fa due domande alla pagina, e si fida delle risposte.
+Sono fissate dalle prove `PattoConLoStack` e `test_patto_con_il_database_acceso`.
+
+| Domanda | Risposta (JSON, sempre 200) |
+|---|---|
+| `GET /api/salute` | `{"versione": "X.Y.Z"}` |
+| `GET /api/stato` | `versione` (testo), `database` (vero o falso), `salvati` (intero), `fuso_del_tak` (intero, secondi). Con `database` vero: `canali` (elenco di `{nome, bit}`), `primo` e `ultimo` (secondi dal 1970, oppure `null` se non c'è nessuna posizione). Con `database` falso: `motivo` (testo) |
+
+Cambiare un nome o un tipo di questi dati, i file del pacchetto o quello che `utente.sql` si aspetta vuol dire
+cambiare il patto: si alza il numero in `FORMATO` e si adegua lo stack prima di rilasciare. Aggiungere dati nuovi no.
+
 ## Prove
 
 ```
@@ -51,4 +68,4 @@ Per rilasciare: alzare `VERSIONE` e pubblicare su `main`.
 
 ## Licenza
 
-AGPL-3.0-or-later. L'idea della linea del tempo con le chat viene da Pinecone (MilUX); nessun codice preso da lì.
+AGPL-3.0-or-later. I colori e l'icona sono quelli del marchio takit. L'idea della linea del tempo con le chat viene da Pinecone (MilUX); nessun codice preso da lì.

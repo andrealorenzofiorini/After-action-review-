@@ -44,7 +44,7 @@ QUI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, QUI)
 import pg  # noqa: E402
 
-VERSIONE = "1.0.0"
+VERSIONE = "1.1.0"
 MASSIMO_ORE = 72                 # la finestra piu' lunga che si puo' chiedere
 MASSIMO_PUNTI = 400000           # oltre, la risposta dice che e' stata troncata
 MASSIMO_CHAT = 20000
@@ -54,6 +54,16 @@ RE_ID = re.compile(r"^[0-9]{8}-[0-9]{4}-[0-9a-f]{8}$")
 RE_NOMINATIVO = re.compile(r"<contact\b[^>]*?\bcallsign=\"([^\"]*)\"")
 RE_SQUADRA = re.compile(r"<__group\b[^>]*?\bname=\"([^\"]*)\"")
 RE_RUOLO = re.compile(r"<__group\b[^>]*?\brole=\"([^\"]*)\"")
+# le forme disegnate sulla mappa (vedi forma())
+RE_VERTICE = re.compile(r"<link\b[^>]*?\bpoint=\"\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)")
+RE_ELLISSE = re.compile(r"<ellipse\b([^>]*)>")
+RE_VOCE = re.compile(r"\b(major|minor|angle)=\"\s*(-?[0-9.eE+]+)\s*\"")
+RE_TRATTO = re.compile(r"<strokeColor\b[^>]*?\bvalue=\"\s*(-?[0-9]{1,11})\s*\"")
+RE_DISTANZA = re.compile(r"<range\b[^>]*?\bvalue=\"\s*([0-9.eE+]+)\s*\"")
+RE_DIREZIONE = re.compile(r"<bearing\b[^>]*?\bvalue=\"\s*(-?[0-9.eE+]+)\s*\"")
+MASSIMO_VERTICI = 2000           # i vertici di una forma: oltre, si tengono i primi
+MASSIMO_DETTAGLIO_FORMA = 200000  # caratteri del dettaglio letti per una forma (un percorso lungo ne ha molti)
+RAGGIO_DELLA_TERRA = 6371008.8
 FILE_DELLA_PAGINA = {"/": ("pagina.html", "text/html; charset=utf-8"),
                      "/pagina.css": ("pagina.css", "text/css; charset=utf-8"),
                      "/pagina.js": ("pagina.js", "text/javascript; charset=utf-8"),
@@ -161,6 +171,82 @@ def chi_e(dettaglio: Optional[str]) -> Tuple[str, str, str]:
     return primo(RE_NOMINATIVO), primo(RE_SQUADRA), primo(RE_RUOLO)
 
 
+def spostato(lat: float, lon: float, metri: float, gradi: float) -> Tuple[float, float]:
+    """Il punto a `metri` da (lat, lon) nella direzione `gradi` (0 = nord, 90 = est)."""
+    d, b = metri / RAGGIO_DELLA_TERRA, math.radians(gradi)
+    f1, l1 = math.radians(lat), math.radians(lon)
+    f2 = math.asin(math.sin(f1) * math.cos(d) + math.cos(f1) * math.sin(d) * math.cos(b))
+    l2 = l1 + math.atan2(math.sin(b) * math.sin(d) * math.cos(f1), math.cos(d) - math.sin(f1) * math.sin(f2))
+    return round(math.degrees(f2), 6), round((math.degrees(l2) + 540) % 360 - 180, 6)
+
+
+def forma(tipo: Optional[str], dettaglio: Optional[str], lat: float, lon: float) -> Optional[dict]:
+    """La forma di un oggetto disegnato sulla mappa, letta dal `detail` del messaggio come lo scrivono ATAK e gli altri
+    programmi TAK. None se l'oggetto e' un punto solo, o se non si capisce (allora resta un segnaposto).
+
+      linea / poligono  vertici in <link point="lat,lon[,quota]"/>: forme libere (u-d-f, chiuse se l'ultimo vertice
+                        torna sul primo), rettangoli (u-d-r, sempre chiusi), percorsi (b-m-r)
+      cerchio           <shape><ellipse major= minor= angle=/></shape> attorno al punto dell'oggetto (u-d-c-c, u-d-c-e);
+                        major e minor presi come semiassi in metri: per i cerchi di ATAK e' il raggio. Non ancora
+                        confrontato con un'ellisse vera disegnata da un telefono
+      linea             distanza e direzione dal punto dell'oggetto (u-rb-a): <range value=metri/> <bearing value=gradi/>
+    Il colore e' quello del tratto (<strokeColor value=intero ARGB/>), se c'e'.
+    """
+    d, tipo = dettaglio or "", tipo or ""
+    fuori: Optional[dict] = None
+    vertici: List[List[float]] = []
+    for m in RE_VERTICE.finditer(d):
+        la, lo = _numero(m.group(1)), _numero(m.group(2))
+        if la is None or lo is None or abs(la) > 90 or abs(lo) > 180 or (la == 0 and lo == 0):
+            continue
+        vertici.append([round(la, 6), round(lo, 6)])
+        if len(vertici) >= MASSIMO_VERTICI:
+            break
+    ellisse = RE_ELLISSE.search(d)
+    if tipo.startswith("u-d-c") and ellisse:
+        voci = {k: _numero(v) for k, v in RE_VOCE.findall(ellisse.group(1))}
+        maggiore, minore = voci.get("major"), voci.get("minor")
+        if maggiore is not None and 0 < maggiore <= 500000:
+            if minore is None or not 0 < minore <= 500000:
+                minore = maggiore
+            fuori = {"tipo": "cerchio", "raggio": round(maggiore, 1), "raggio2": round(minore, 1),
+                     "angolo": round((voci.get("angle") or 0) % 360, 1)}
+    elif tipo.startswith("u-rb"):
+        metri, gradi = RE_DISTANZA.search(d), RE_DIREZIONE.search(d)
+        metri, gradi = (_numero(metri.group(1)) if metri else None), (_numero(gradi.group(1)) if gradi else None)
+        if metri is not None and gradi is not None and 0 < metri <= 2000000:
+            fuori = {"tipo": "linea", "punti": [[lat, lon], list(spostato(lat, lon, metri, gradi))]}
+    elif len(vertici) >= 2:
+        chiusa = tipo.startswith("u-d-r") or (len(vertici) >= 4 and vertici[0] == vertici[-1])
+        if chiusa and vertici[0] == vertici[-1]:
+            vertici = vertici[:-1]
+        if chiusa and len(vertici) >= 3:
+            fuori = {"tipo": "poligono", "punti": vertici}
+        else:
+            fuori = {"tipo": "linea", "punti": vertici}
+    if fuori is None:
+        return None
+    tratto = RE_TRATTO.search(d)
+    if tratto:
+        fuori["colore"] = "#%06x" % (int(tratto.group(1)) & 0xFFFFFF)
+    return fuori
+
+
+def contorno(o: dict, lati: int = 48) -> List[List[float]]:
+    """I vertici [lat, lon] della forma di un oggetto, per chi sa disegnare solo linee (il file KMZ): un cerchio
+    diventa un poligono di `lati` lati."""
+    f = o["forma"]
+    if f["tipo"] != "cerchio":
+        return f["punti"]
+    asse, fuori = math.radians(f.get("angolo", 0)), []
+    for n in range(lati):
+        t = 2 * math.pi * n / lati
+        x, y = f["raggio"] * math.cos(t), f.get("raggio2", f["raggio"]) * math.sin(t)     # lungo l'asse e di traverso
+        nord, est = x * math.cos(asse) - y * math.sin(asse), x * math.sin(asse) + y * math.cos(asse)
+        fuori.append(list(spostato(o["lat"], o["lon"], math.hypot(nord, est), math.degrees(math.atan2(est, nord)))))
+    return fuori
+
+
 def leggi_finestra(db: pg.Collegamento, da: int, a: int, bit: List[int], fuso: int = 0) -> dict:
     """Tutto quello che il TAK Server ha tra due istanti (secondi dal 1970, ora universale)."""
     da, a, fuso = int(da), int(a), int(fuso)
@@ -169,7 +255,7 @@ def leggi_finestra(db: pg.Collegamento, da: int, a: int, bit: List[int], fuso: i
     filtro = filtro_canali(bit)
     tracce: Dict[str, dict] = {}
     oggetti: Dict[str, dict] = {}
-    conti = {"righe": 0, "senza_posizione": 0, "punti": 0}
+    conti = {"righe": 0, "senza_posizione": 0, "punti": 0}        # "forme" si aggiunge in fondo
     troncato = False
     domanda = (f"SELECT uid, cot_type, extract(epoch from servertime), event_pt::text, point_hae FROM cot_router "
                f"WHERE {quando}{filtro} ORDER BY servertime, id LIMIT {MASSIMO_PUNTI + 1}")
@@ -214,6 +300,18 @@ def leggi_finestra(db: pg.Collegamento, da: int, a: int, bit: List[int], fuso: i
     for cosa in list(tracce.values()) + list(oggetti.values()):
         if not cosa["nome"]:
             cosa["nome"] = cosa["uid"][:40]
+    # le forme disegnate (zone, linee, cerchi, percorsi): dall'ultimo messaggio di ogni oggetto nella finestra
+    if oggetti:
+        domanda = (f"SELECT DISTINCT ON (uid) uid, cot_type, left(detail, {MASSIMO_DETTAGLIO_FORMA}) FROM cot_router "
+                   f"WHERE {quando}{filtro} AND detail IS NOT NULL AND cot_type NOT LIKE 'a-%' AND cot_type NOT LIKE 't-%' "
+                   f"ORDER BY uid, id DESC")
+        for uid, tipo, dettaglio in db.righe(domanda):
+            o = oggetti.get(uid)
+            if o is None:
+                continue
+            disegno = forma(tipo, dettaglio, o["lat"], o["lon"])
+            if disegno:
+                o["forma"] = disegno
     # le chat: qui l'orario ha il fuso, quindi e' gia' assoluto
     quando_chat = f"servertime >= to_timestamp({da}) AND servertime < to_timestamp({a})"
     chat = []
@@ -234,8 +332,9 @@ def leggi_finestra(db: pg.Collegamento, da: int, a: int, bit: List[int], fuso: i
             voce["lat"], voce["lon"] = dove
         chat.append(voce)
     elenco = sorted(tracce.values(), key=lambda x: (x["nome"].lower(), x["uid"]))
-    return {"da": da, "a": a, "troncato": troncato, "conti": dict(conti, chat=len(chat), tracce=len(elenco),
-                                                                    oggetti=len(oggetti)),
+    return {"da": da, "a": a, "troncato": troncato,
+            "conti": dict(conti, chat=len(chat), tracce=len(elenco), oggetti=len(oggetti),
+                          forme=sum(1 for o in oggetti.values() if "forma" in o)),
             "tracce": elenco, "oggetti": sorted(oggetti.values(), key=lambda x: x["t"]), "chat": chat}
 
 
@@ -402,7 +501,8 @@ def _quando(t: float) -> str:
 
 
 def kmz(dati: dict, titolo: str) -> bytes:
-    """Un file che Google Earth e ATAK aprono: una traccia con gli orari per ognuno, gli oggetti, le chat con posizione."""
+    """Un file che Google Earth e ATAK aprono: una traccia con gli orari per ognuno, gli oggetti (con la loro forma, se
+    sono zone, linee o cerchi), le chat con posizione."""
     r = ['<?xml version="1.0" encoding="UTF-8"?>',
          '<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">', "<Document>",
          f"<name>{xml(titolo)}</name>",
@@ -416,8 +516,22 @@ def kmz(dati: dict, titolo: str) -> bytes:
         r.append("</gx:Track></Placemark>")
     r.append("</Folder><Folder><name>Oggetti sulla mappa</name>")
     for o in dati.get("oggetti", []):
-        r.append(f"<Placemark><name>{xml(o['nome'])}</name><TimeStamp><when>{_quando(o['t'])}</when></TimeStamp>"
-                 f"<Point><coordinates>{o['lon']},{o['lat']},0</coordinates></Point></Placemark>")
+        testa = f"<Placemark><name>{xml(o['nome'])}</name><TimeStamp><when>{_quando(o['t'])}</when></TimeStamp>"
+        f = o.get("forma")
+        if not f:
+            r.append(f"{testa}<Point><coordinates>{o['lon']},{o['lat']},0</coordinates></Point></Placemark>")
+            continue
+        vertici = contorno(o)
+        colore = f.get("colore", "#ffc02e")                       # nel KML i colori si scrivono aabbggrr
+        stile = (f"<Style><LineStyle><color>ff{colore[5:7]}{colore[3:5]}{colore[1:3]}</color><width>3</width></LineStyle>"
+                 f"<PolyStyle><color>33{colore[5:7]}{colore[3:5]}{colore[1:3]}</color></PolyStyle></Style>")
+        if f["tipo"] == "linea":
+            giro = " ".join(f"{lo},{la},0" for la, lo in vertici)
+            r.append(f"{testa}{stile}<LineString><tessellate>1</tessellate><coordinates>{giro}</coordinates></LineString></Placemark>")
+        else:
+            giro = " ".join(f"{lo},{la},0" for la, lo in vertici + vertici[:1])
+            r.append(f"{testa}{stile}<Polygon><tessellate>1</tessellate><outerBoundaryIs><LinearRing><coordinates>{giro}"
+                     f"</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>")
     r.append("</Folder><Folder><name>Chat</name>")
     for c in dati.get("chat", []):
         if "lat" not in c:

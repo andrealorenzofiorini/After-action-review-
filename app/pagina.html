@@ -4,13 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#14181D">
 <title>Revisione degli interventi</title>
 <link rel="icon" href="/icona.svg">
 <link rel="stylesheet" href="/pagina.css">
 </head>
 <body>
 <header id="cima">
-  <h1>Revisione</h1>
+  <h1><img src="/icona.svg" alt="">Revisione</h1>
   <form id="scelta" autocomplete="off">
     <label>Giorno <input type="date" id="giorno" required></label>
     <label>Dalle <input type="time" id="dalle" required></label>
@@ -60,6 +61,13 @@
       <option value="300">5 min</option><option value="1800" selected>30 min</option><option value="0">tutta</option>
     </select>
   </label>
+  <div class="gruppo" role="group" aria-label="Ingrandimento della linea del tempo">Linea del tempo
+    <div>
+      <button type="button" id="t-meno" disabled title="Rimpicciolisci la linea del tempo" aria-label="Rimpicciolisci la linea del tempo">−</button>
+      <button type="button" id="t-piu" disabled title="Ingrandisci la linea del tempo" aria-label="Ingrandisci la linea del tempo">+</button>
+      <button type="button" id="t-tutto" disabled title="Mostra tutta la finestra">Tutta</button>
+    </div>
+  </div>
   <output id="adesso">--:--:--</output>
   <span class="spazio"></span>
   <button type="button" id="segna" disabled>⚑ Segna</button>
