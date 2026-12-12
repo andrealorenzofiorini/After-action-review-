@@ -11,10 +11,15 @@ Come lavora
   - Nessuna domanda al database contiene testo arrivato dalla pagina: solo numeri interi (orari, posizioni dei bit
     dei canali presi dalla tabella `groups`).
 
-Tabelle e colonne lette sul sorgente pubblico del TAK Server 5.7 (takserver-schemamanager, V7, V18, V43):
-  cot_router(id, uid, cot_type, servertime timestamp SENZA fuso, detail text, event_pt geometry, point_hae, groups bit varying)
-  cot_router_chat(..., servertime timestamp CON fuso, sender_callsign, dest_callsign, chat_room, chat_content, groups)
+Tabelle e colonne lette sul sorgente pubblico del TAK Server 5.7 (takserver-schemamanager, V7, V8, V13, V18, V43):
+  cot_router(id, uid, cot_type, servertime timestamptz, detail text, event_pt geometry, point_hae, groups bit varying)
+  cot_router_chat(..., servertime timestamptz, sender_callsign, dest_callsign, chat_room, chat_content, groups)
   groups(name, bitpos)
+servertime ha il fuso in tutte e due le tabelle (cot_router dalla V8, del 2015) e lo scrive il database (now()): e' un
+istante, che non dipende dall'orologio di nessun contenitore. Le domande lo confrontano con istanti (to_timestamp), e
+la sessione lavora in ora universale (SET TIME ZONE): il database del TAK Server ha l'orologio di New York (i suoi
+registri sono in EST), e un orario scritto senza fuso verrebbe letto come ora di New York. Fino alla 1.1.0 qui c'era
+scritto "SENZA fuso", letto solo nella V7: la finestra delle posizioni cadeva cinque ore dopo quella chiesta.
 Il canale con posizione `bitpos` e' il bit `length(groups) - 1 - bitpos` contato da sinistra (RemoteUtil.bitVectorToString).
 La posizione (`event_pt`) si legge come testo esadecimale (EWKB) e si decodifica qui: cosi' non servono le funzioni
 di PostGIS e le prove girano su un PostgreSQL qualunque.
@@ -44,7 +49,7 @@ QUI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, QUI)
 import pg  # noqa: E402
 
-VERSIONE = "1.1.0"
+VERSIONE = "1.1.1"
 MASSIMO_ORE = 72                 # la finestra piu' lunga che si puo' chiedere
 MASSIMO_PUNTI = 400000           # oltre, la risposta dice che e' stata troncata
 MASSIMO_CHAT = 20000
@@ -98,20 +103,11 @@ class Impostazioni:
     def interventi(self) -> str:
         return os.path.join(self.dati, "interventi")
 
-    def fuso_del_tak(self) -> int:
-        """Di quanti secondi l'orologio con cui il TAK Server scrive `servertime` e' avanti sull'ora universale.
-        Lo misura servizi/prepara.sh (di solito 0) e lo lascia in <dati>/impostazioni.json."""
-        try:
-            with open(os.path.join(self.dati, "impostazioni.json"), encoding="utf-8") as f:
-                v = int(json.load(f).get("fuso_del_tak", 0))
-            return v if -14 * 3600 <= v <= 14 * 3600 else 0
-        except (OSError, ValueError, TypeError, AttributeError):
-            return 0
-
     def collegati(self) -> pg.Collegamento:
         c = pg.Collegamento(self.db_indirizzo, self.db_porta, self.db_nome, self.db_utente, self.db_password)
         c.tutte("SET default_transaction_read_only = on")
         c.tutte("SET statement_timeout = 90000")
+        c.tutte("SET TIME ZONE 'UTC'")              # anche utente.sql la mette al ruolo; qui vale in ogni caso
         return c
 
 
@@ -247,11 +243,10 @@ def contorno(o: dict, lati: int = 48) -> List[List[float]]:
     return fuori
 
 
-def leggi_finestra(db: pg.Collegamento, da: int, a: int, bit: List[int], fuso: int = 0) -> dict:
+def leggi_finestra(db: pg.Collegamento, da: int, a: int, bit: List[int]) -> dict:
     """Tutto quello che il TAK Server ha tra due istanti (secondi dal 1970, ora universale)."""
-    da, a, fuso = int(da), int(a), int(fuso)
-    quando = (f"servertime >= 'epoch'::timestamp + interval '{da + fuso} seconds' "
-              f"AND servertime < 'epoch'::timestamp + interval '{a + fuso} seconds'")
+    da, a = int(da), int(a)
+    quando = f"servertime >= to_timestamp({da}) AND servertime < to_timestamp({a})"     # istanti: vedi in cima
     filtro = filtro_canali(bit)
     tracce: Dict[str, dict] = {}
     oggetti: Dict[str, dict] = {}
@@ -272,7 +267,7 @@ def leggi_finestra(db: pg.Collegamento, da: int, a: int, bit: List[int], fuso: i
         if dove is None or istante is None:
             conti["senza_posizione"] += 1
             continue
-        istante = round(istante - fuso, 1)
+        istante = round(istante, 1)
         if tipo.startswith("a-"):
             tr = tracce.get(uid)
             if tr is None:
@@ -312,8 +307,8 @@ def leggi_finestra(db: pg.Collegamento, da: int, a: int, bit: List[int], fuso: i
             disegno = forma(tipo, dettaglio, o["lat"], o["lon"])
             if disegno:
                 o["forma"] = disegno
-    # le chat: qui l'orario ha il fuso, quindi e' gia' assoluto
-    quando_chat = f"servertime >= to_timestamp({da}) AND servertime < to_timestamp({a})"
+    # le chat: stessa finestra, stessi istanti
+    quando_chat = quando
     chat = []
     domanda = (f"SELECT extract(epoch from servertime), sender_callsign, dest_callsign, chat_room, chat_content, "
                f"event_pt::text FROM cot_router_chat WHERE {quando_chat}{filtro} ORDER BY servertime, id "
@@ -338,11 +333,11 @@ def leggi_finestra(db: pg.Collegamento, da: int, a: int, bit: List[int], fuso: i
             "tracce": elenco, "oggetti": sorted(oggetti.values(), key=lambda x: x["t"]), "chat": chat}
 
 
-def estremi(db: pg.Collegamento, fuso: int = 0) -> dict:
+def estremi(db: pg.Collegamento) -> dict:
     """Da quando a quando il TAK Server ha ancora posizioni (None se non ne ha)."""
     r = db.tutte("SELECT extract(epoch from min(servertime)), extract(epoch from max(servertime)) FROM cot_router")
     primo, ultimo = (_numero(r[0][0]), _numero(r[0][1])) if r else (None, None)
-    return {"primo": None if primo is None else int(primo - fuso), "ultimo": None if ultimo is None else int(ultimo - fuso)}
+    return {"primo": None if primo is None else int(primo), "ultimo": None if ultimo is None else int(ultimo)}
 
 
 # --- gli interventi salvati ------------------------------------------------------------------------------------
@@ -613,7 +608,7 @@ class Pagina(BaseHTTPRequestHandler):
         try:
             with self.impostazioni.collegati() as db:
                 bit, nomi = bit_puliti(bit_chiesti, canali(db))
-                return leggi_finestra(db, da, a, bit, self.impostazioni.fuso_del_tak()), nomi
+                return leggi_finestra(db, da, a, bit), nomi
         finally:
             UNA_ALLA_VOLTA.release()
 
@@ -628,11 +623,12 @@ class Pagina(BaseHTTPRequestHandler):
         if metodo == "GET" and percorso == "/api/salute":
             return self._json({"versione": VERSIONE})
         if metodo == "GET" and percorso == "/api/stato":
+            # fuso_del_tak: dalla 1.1.1 sempre 0 (gli orari sono istanti); resta perche' fa parte del patto con lo stack
             stato = {"versione": VERSIONE, "database": False, "salvati": len(self.archivio.elenco()),
-                     "fuso_del_tak": self.impostazioni.fuso_del_tak(), "massimo_ore": MASSIMO_ORE}
+                     "fuso_del_tak": 0, "massimo_ore": MASSIMO_ORE}
             try:
                 with self.impostazioni.collegati() as db:
-                    stato.update(database=True, canali=canali(db), **estremi(db, stato["fuso_del_tak"]))
+                    stato.update(database=True, canali=canali(db), **estremi(db))
             except pg.ErroreDatabase as e:
                 stato["motivo"] = str(e)[:300]
             return self._json(stato)

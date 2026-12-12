@@ -47,10 +47,17 @@ Sono fissate dalle prove `PattoConLoStack` e `test_patto_con_il_database_acceso`
 | Domanda | Risposta (JSON, sempre 200) |
 |---|---|
 | `GET /api/salute` | `{"versione": "X.Y.Z"}` |
-| `GET /api/stato` | `versione` (testo), `database` (vero o falso), `salvati` (intero), `fuso_del_tak` (intero, secondi). Con `database` vero: `canali` (elenco di `{nome, bit}`), `primo` e `ultimo` (secondi dal 1970, oppure `null` se non c'è nessuna posizione). Con `database` falso: `motivo` (testo) |
+| `GET /api/stato` | `versione` (testo), `database` (vero o falso), `salvati` (intero), `fuso_del_tak` (intero, dalla 1.1.1 sempre `0`: resta per gli stack che lo leggono). Con `database` vero: `canali` (elenco di `{nome, bit}`), `primo` e `ultimo` (secondi dal 1970, oppure `null` se non c'è nessuna posizione). Con `database` falso: `motivo` (testo) |
+| `GET /` | La pagina: risposta 200, `text/html`, con "Revisione" nel `<title>`. Lo stack la apre per sapere se si vede davvero (dalla `2.4.6`) |
 
 Cambiare un nome o un tipo di questi dati, i file del pacchetto o quello che `utente.sql` si aspetta vuol dire
 cambiare il patto: si alza il numero in `FORMATO` e si adegua lo stack prima di rilasciare. Aggiungere dati nuovi no.
+
+## Orari
+
+`servertime` ha il fuso in `cot_router` (dalla V8 del TAK Server) e in `cot_router_chat`, e lo scrive il database: è un
+istante. Il programma lo confronta con istanti e lavora in ora universale, anche se il database del TAK Server ha un
+altro orologio (sul laboratorio, New York). Le prove girano con il database di prova a New York apposta.
 
 ## Prove
 

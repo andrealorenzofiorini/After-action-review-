@@ -12,6 +12,9 @@ $$;
 ALTER ROLE takit_revisione LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '@PASSWORD@';
 ALTER ROLE takit_revisione SET default_transaction_read_only = on;
 ALTER ROLE takit_revisione SET statement_timeout = '90s';
+-- Ora universale: servertime ha il fuso, e il database del TAK Server ha l'orologio di New York. Un orario scritto senza
+-- fuso sarebbe letto come ora di New York (dalla 1.1.1; il programma lo mette anche alla sessione).
+ALTER ROLE takit_revisione SET timezone = 'UTC';
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM takit_revisione;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM takit_revisione;
 GRANT USAGE ON SCHEMA public TO takit_revisione;

@@ -54,8 +54,8 @@ def bit(posizioni, lungo=64):
 
 TABELLE = """
 CREATE TABLE cot_router (id SERIAL PRIMARY KEY, uid varchar NOT NULL, cot_type varchar, access varchar, qos varchar,
-  opex varchar, "start" timestamp(3), "time" timestamp(3), stale timestamp(3), how varchar, point_hae numeric,
-  point_ce numeric, point_le numeric, detail text, servertime timestamp(3), servertime_hour timestamp(3),
+  opex varchar, "start" timestamptz(3), "time" timestamptz(3), stale timestamptz(3), how varchar, point_hae numeric,
+  point_ce numeric, point_le numeric, detail text, servertime timestamptz(3) DEFAULT now(), servertime_hour timestamptz(3),
   event_pt text, groups bit varying, caveat text, releaseableto text);
 CREATE TABLE cot_router_chat (id SERIAL PRIMARY KEY, uid varchar NOT NULL, cot_type varchar, access varchar,
   qos varchar, opex varchar, "start" timestamptz(3), "time" timestamptz(3), stale timestamptz(3), how varchar,
@@ -76,10 +76,10 @@ def _sql(testo):
     return "NULL" if testo is None else "'" + str(testo).replace("'", "''") + "'"
 
 
-def dati_finti(inizio=INIZIO, fuso=0, seme=7):
+def dati_finti(inizio=INIZIO, seme=7):
     """Un intervento di due ore e mezza sopra Varese: cinque telefoni, una radio, il campo base, un elicottero, due
     oggetti messi sulla mappa e una ventina di messaggi. Restituisce le righe SQL da caricare.
-    `fuso`: di quanti secondi l'orologio che scrive servertime in cot_router e' avanti sull'ora universale."""
+    Gli orari si scrivono come istanti (to_timestamp): servertime ha il fuso, come nel TAK Server dalla V8."""
     caso = random.Random(seme)
     righe = []
 
@@ -90,7 +90,7 @@ def dati_finti(inizio=INIZIO, fuso=0, seme=7):
                          f'<__group name="{squadra}" role="Team Member"/><track speed="1.2" course="80.0"/></detail>')
         righe.append("INSERT INTO cot_router (uid, cot_type, how, point_hae, detail, servertime, event_pt, groups) VALUES ("
                      f"{_sql(uid)}, {_sql(tipo)}, 'm-g', {quota}, {_sql(dettaglio)}, "
-                     f"'epoch'::timestamp + interval '{t + fuso} seconds', {_sql(ewkb(lat, lon))}, B'{bit(canali, lungo)}');")
+                     f"to_timestamp({t}), {_sql(ewkb(lat, lon))}, B'{bit(canali, lungo)}');")
 
     base = (45.8597, 8.7930)                       # il piazzale da cui si parte
     for n in range(1, 6):
@@ -121,11 +121,11 @@ def dati_finti(inizio=INIZIO, fuso=0, seme=7):
     posizione("ANDROID-0009", "t-x-c-t", inizio + 300, base[0], base[1], None, "", [SQUADRA])           # un "ping"
     righe.append("INSERT INTO cot_router (uid, cot_type, detail, servertime, event_pt, groups) VALUES ('punto-1', 'b-m-p-s-m', "
                  "'<detail><contact callsign=\"Ritrovamento\"/></detail>', "
-                 f"'epoch'::timestamp + interval '{inizio + 5700 + fuso} seconds', {_sql(ewkb(45.8712, 8.8101))}, B'{bit([SQUADRA])}');")
+                 f"to_timestamp({inizio + 5700}), {_sql(ewkb(45.8712, 8.8101))}, B'{bit([SQUADRA])}');")
 
     def oggetto(uid, tipo, dopo, lat, lon, dettaglio):
         righe.append("INSERT INTO cot_router (uid, cot_type, detail, servertime, event_pt, groups) VALUES ("
-                     f"{_sql(uid)}, {_sql(tipo)}, {_sql(dettaglio)}, 'epoch'::timestamp + interval '{inizio + dopo + fuso} seconds', "
+                     f"{_sql(uid)}, {_sql(tipo)}, {_sql(dettaglio)}, to_timestamp({inizio + dopo}), "
                      f"{_sql(ewkb(lat, lon))}, B'{bit([SQUADRA])}');")
 
     # le forme disegnate, scritte come le scrive ATAK. La zona viene disegnata e poi allargata: vale l'ultima.
@@ -373,6 +373,13 @@ class PattoConLoStack(unittest.TestCase):
         self.assertEqual(self.chiedi("/api/salute"), {"versione": revisione.VERSIONE})
         self.assertRegex(revisione.VERSIONE, r"^\d{1,3}\.\d{1,3}\.\d{1,3}$")
 
+    def test_la_pagina_si_apre(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.imp.porta}/", timeout=30) as r:
+            self.assertEqual(r.status, 200)
+            self.assertTrue(r.headers["Content-Type"].startswith("text/html"))
+            testo = r.read().decode("utf-8")
+        self.assertRegex(testo, r"<title>[^<]*Revisione[^<]*</title>")
+
     def test_stato_con_il_database_che_non_risponde(self):
         stato = self.chiedi("/api/stato")                     # risponde 200 anche cosi': il motivo e' nella risposta
         self.assertEqual(stato["versione"], revisione.VERSIONE)
@@ -380,7 +387,7 @@ class PattoConLoStack(unittest.TestCase):
         self.assertIsInstance(stato["motivo"], str)
         self.assertTrue(stato["motivo"].strip())
         self.assertIs(type(stato["salvati"]), int)
-        self.assertIs(type(stato["fuso_del_tak"]), int)
+        self.assertEqual(stato["fuso_del_tak"], 0)               # dalla 1.1.1 sempre 0: resta nel patto per lo stack
 
 
 def patto_con_il_database_acceso(prova, stato):
@@ -395,7 +402,7 @@ def patto_con_il_database_acceso(prova, stato):
         prova.assertIn(voce, stato)
         prova.assertTrue(stato[voce] is None or type(stato[voce]) is int, voce)
     prova.assertIs(type(stato["salvati"]), int)
-    prova.assertIs(type(stato["fuso_del_tak"]), int)
+    prova.assertEqual(stato["fuso_del_tak"], 0)
 
 
 class Pacchetto(unittest.TestCase):
@@ -449,7 +456,7 @@ def porta_libera():
 class DatabaseDiProva:
     """Un PostgreSQL vero in una cartella provvisoria, con le tabelle del TAK Server e l'utente della revisione."""
 
-    def __init__(self, fuso=0):
+    def __init__(self):
         self.bin = postgres()
         self.base = tempfile.mkdtemp(prefix="takit-revisione-")
         self.porta = porta_libera()
@@ -466,7 +473,7 @@ class DatabaseDiProva:
         self.psql(leggi("utente.sql").replace("@PASSWORD@", PASSWORD))
         self.psql("SET password_encryption = 'md5'; CREATE ROLE vecchio_modo LOGIN PASSWORD 'vecchia'; "
                   "GRANT SELECT ON groups TO vecchio_modo;")
-        self.psql("\n".join(dati_finti(fuso=fuso)))
+        self.psql("\n".join(dati_finti()))
 
     def psql(self, testo, database="cot"):
         r = subprocess.run([os.path.join(self.bin, "psql"), "-h", self.base, "-p", str(self.porta), "-U", "postgres",
@@ -584,17 +591,36 @@ class ConIlDatabase(unittest.TestCase):
         self.assertEqual(len([t for t in solo_squadra["tracce"] if t["nome"] == "VARESE 1"][0]["punti"]), 450)
         self.assertEqual((vuota["tracce"], vuota["chat"], vuota["oggetti"]), ([], [], []))
 
-    def test_quando_il_tak_server_scrive_con_un_altro_orologio(self):
-        self.db.psql("\n".join(r.replace("ANDROID-", "SFASATO-") for r in dati_finti(INIZIO + 400000, fuso=-18000)
-                               if "ANDROID-0001" in r))
+    def test_il_fuso_del_database_non_sposta_la_finestra(self):
+        """Il database di prova ha l'orologio di New York (5 ore indietro), come quello del TAK Server sul laboratorio,
+        che scrive i suoi registri in EST. servertime ha il fuso (TAK Server, V8): la finestra chiesta deve essere
+        esattamente quella, al secondo, e non cinque ore dopo. Fino alla 1.1.0 lo era solo con il database in ora
+        universale (12/12/2026)."""
+        t0 = INIZIO + 500000
+        self.db.psql("INSERT INTO cot_router (uid, cot_type, servertime, event_pt, groups) VALUES "
+                     + ", ".join(f"('BORDO-{n}', 'a-f-G-U-C', to_timestamp({t0 + n}), {_sql(ewkb(45.86, 8.79))}, B'{bit([SQUADRA])}')"
+                                 for n in (-1, 0, 599, 600)) + ";")
         try:
             with self.imp.collegati() as db:
-                senza = revisione.leggi_finestra(db, INIZIO + 400000, INIZIO + 409000, [])
-                con = revisione.leggi_finestra(db, INIZIO + 400000, INIZIO + 409000, [], fuso=-18000)
+                self.assertEqual(db.tutte("SHOW timezone"), [["UTC"]])
+                d = revisione.leggi_finestra(db, t0, t0 + 600, [])
+                e = revisione.estremi(db)
         finally:
-            self.db.psql("DELETE FROM cot_router WHERE uid LIKE 'SFASATO-%'")
-        self.assertEqual(senza["tracce"], [])
-        self.assertEqual(con["tracce"][0]["punti"][0][0], INIZIO + 400001)
+            self.db.psql("DELETE FROM cot_router WHERE uid LIKE 'BORDO-%'")
+        self.assertEqual(sorted((t["uid"], t["punti"][0][0]) for t in d["tracce"]),
+                         [("BORDO-0", t0), ("BORDO-599", t0 + 599)])
+        self.assertEqual(e["ultimo"], t0 + 600)
+        # e anche se il ruolo non avesse l'impostazione di utente.sql: la sessione la mette da sola
+        self.db.psql("ALTER ROLE takit_revisione RESET timezone;")
+        try:
+            with self.imp.collegati() as db:
+                self.assertEqual(db.tutte("SHOW timezone"), [["UTC"]])
+        finally:
+            self.db.psql("ALTER ROLE takit_revisione SET timezone = 'UTC';")
+
+    def test_il_ruolo_ha_l_ora_universale(self):
+        with pg.Collegamento("127.0.0.1", self.db.porta, "cot", "takit_revisione", PASSWORD) as db:   # senza i SET del programma
+            self.assertEqual(db.tutte("SHOW timezone"), [["UTC"]])
 
     # --- la pagina
     def chiedi(self, percorso, metodo="GET", corpo=None, intestazioni=None):
