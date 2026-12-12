@@ -24,8 +24,11 @@ Il canale con posizione `bitpos` e' il bit `length(groups) - 1 - bitpos` contato
 La posizione (`event_pt`) si legge come testo esadecimale (EWKB) e si decodifica qui: cosi' non servono le funzioni
 di PostGIS e le prove girano su un PostgreSQL qualunque.
 
+Il verbale (POST /api/verbale) e' un PDF fatto da verbale.py, con l'anteprima delle sue pagine nella stessa risposta.
+
 Dietro al login dello stack, solo per gli amministratori: chi arriva qui e' gia' passato dall'ingresso.
 """
+import base64
 import gzip
 import html
 import io
@@ -48,8 +51,9 @@ from xml.sax.saxutils import escape as xml
 QUI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, QUI)
 import pg  # noqa: E402
+import verbale  # noqa: E402
 
-VERSIONE = "1.1.1"
+VERSIONE = "1.2.0"
 MASSIMO_ORE = 72                 # la finestra piu' lunga che si puo' chiedere
 MASSIMO_PUNTI = 400000           # oltre, la risposta dice che e' stata troncata
 MASSIMO_CHAT = 20000
@@ -72,9 +76,12 @@ RAGGIO_DELLA_TERRA = 6371008.8
 FILE_DELLA_PAGINA = {"/": ("pagina.html", "text/html; charset=utf-8"),
                      "/pagina.css": ("pagina.css", "text/css; charset=utf-8"),
                      "/pagina.js": ("pagina.js", "text/javascript; charset=utf-8"),
-                     "/icona.svg": ("icona.svg", "image/svg+xml")}
+                     "/icona.svg": ("icona.svg", "image/svg+xml"),
+                     # il carattere del verbale, per l'anteprima (lo stesso che sta dentro il PDF: vedi verbale.py)
+                     "/caratteri/AtkinsonHyperlegibleNext-Regular.ttf": ("AtkinsonHyperlegibleNext-Regular.ttf", "font/ttf"),
+                     "/caratteri/AtkinsonHyperlegibleNext-Bold.ttf": ("AtkinsonHyperlegibleNext-Bold.ttf", "font/ttf")}
 # Le carte di fondo si scaricano dal browser di chi guarda: sono i soli indirizzi esterni permessi alla pagina.
-REGOLE_DELLA_PAGINA = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+REGOLE_DELLA_PAGINA = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; font-src 'self'; "
                        "img-src 'self' data: https://tile.openstreetmap.org https://*.tile.opentopomap.org; "
                        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 UNA_ALLA_VOLTA = threading.BoundedSemaphore(2)     # al massimo due domande pesanti insieme
@@ -641,6 +648,27 @@ class Pagina(BaseHTTPRequestHandler):
             nome = "revisione-" + time.strftime("%Y%m%d-%H%M", time.gmtime(dati["da"])) + ".kmz"
             return self._rispondi(200, kmz(dati, "Revisione"), "application/vnd.google-earth.kmz",
                                   {"Content-Disposition": f'attachment; filename="{nome}"'})
+        if metodo == "POST" and percorso == "/api/verbale":
+            # Il verbale in PDF e, nella stessa risposta, le sue pagine per l'anteprima: la pagina mostra queste e,
+            # se si preme "Scarica", salva proprio quel PDF. Di un intervento salvato si usa la copia salvata.
+            self._dalla_pagina()
+            c = self._corpo()
+            ident = c.get("intervento")
+            if ident not in (None, ""):
+                if not isinstance(ident, str):
+                    raise Rifiuto("intervento non trovato", 404)
+                dati = self.archivio.leggi(ident)
+                scheda = dati.pop("salvato", None) or {}
+                nomi = scheda.get("canali") or dati.get("canali") or []
+                segni = segnalibri_puliti(c["segnalibri"]) if "segnalibri" in c else scheda.get("segnalibri") or []
+            else:
+                dati, nomi = self._finestra(c.get("da"), c.get("a"), c.get("canali"))
+                scheda, segni = None, segnalibri_puliti(c.get("segnalibri"))
+            fatto = verbale.verbale(dati, scheda=scheda, segnalibri=segni, canali=nomi, chi=self._chi(),
+                                    versione=VERSIONE, contorno=contorno)
+            risposta = fatto.anteprima()
+            risposta["pdf"] = base64.b64encode(fatto.pdf).decode("ascii")
+            return self._json(risposta)
         if percorso == "/api/interventi":
             if metodo == "GET":
                 return self._json({"interventi": self.archivio.elenco()})

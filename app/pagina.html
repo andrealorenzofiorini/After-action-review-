@@ -73,7 +73,7 @@
   <button type="button" id="segna" disabled>⚑ Segna</button>
   <button type="button" id="salva" disabled>Salva…</button>
   <a id="kmz" class="bottone" hidden download>KMZ</a>
-  <button type="button" id="verbale" disabled>Verbale</button>
+  <button type="button" id="verbale" disabled title="Anteprima del verbale, poi il PDF">Verbale…</button>
 </section>
 <section id="tempo-scatola" aria-label="Linea del tempo">
   <canvas id="tempo"></canvas>
@@ -99,6 +99,13 @@
   <p class="piccolo" id="g-quando"></p>
   <label>Che cosa succede <input type="text" id="g-testo" maxlength="200" placeholder="Ritrovamento"></label>
   <div class="in-fondo"><button type="button" data-chiudi>Annulla</button><button type="button" id="g-conferma" class="primo">Segna</button></div>
+</dialog>
+<dialog id="d-verbale" class="largo" aria-labelledby="v-titolo">
+  <h2 id="v-titolo">Anteprima del verbale</h2>
+  <p class="piccolo" id="v-stato" role="status"></p>
+  <p class="errore" id="v-errore" hidden></p>
+  <div id="v-pagine" tabindex="0" aria-label="Le pagine del verbale"></div>
+  <div class="in-fondo"><button type="button" data-chiudi>Chiudi</button><button type="button" id="v-scarica" class="primo" disabled>Scarica il PDF</button></div>
 </dialog>
 <script src="/pagina.js"></script>
 </body>

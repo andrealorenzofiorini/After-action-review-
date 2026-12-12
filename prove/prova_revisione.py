@@ -5,6 +5,7 @@ TAK Server fatte come nel sorgente pubblico 5.7 (takserver-schemamanager V7, V18
 stesso file che usa l'installazione (utente.sql). La colonna della posizione e' un testo con dentro quello
 che PostGIS mostra per un punto: il programma la legge cosi' apposta, per non dipendere da PostGIS.
 """
+import base64
 import glob
 import gzip
 import io
@@ -12,6 +13,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -22,6 +24,7 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 
 QUI = os.path.dirname(os.path.abspath(__file__))
 RADICE = os.path.dirname(QUI)
@@ -29,6 +32,7 @@ sys.path.insert(0, os.path.join(RADICE, "app"))
 
 import pg  # noqa: E402
 import revisione  # noqa: E402
+import verbale  # noqa: E402
 
 INIZIO = 1795507200          # 24/11/2026 09:00 in Italia (08:00 ora universale)
 PASSWORD = "Prova_di-Revisione_0123456789"
@@ -336,6 +340,250 @@ class SenzaDatabase(unittest.TestCase):
         self.assertIn("Zona &lt;A&gt;", kml)
 
 
+def oggetti_del_pdf(contenuto: bytes) -> dict:
+    """Gli oggetti di un PDF, trovati con la sua tabella (xref): ogni posto scritto li' deve essere davvero l'inizio
+    dell'oggetto con quel numero, e gli oggetti devono finire dove comincia il successivo."""
+    dove = int(contenuto[contenuto.rindex(b"startxref") + 9:].split()[0])
+    assert contenuto[dove:dove + 5] == b"xref\n", "startxref non porta alla tabella"
+    righe = contenuto[dove:].split(b"\n")
+    quanti = int(righe[1].split()[1])
+    assert righe[2] == b"0000000000 65535 f "
+    posti = sorted((int(righe[2 + n].split()[0]), n) for n in range(1, quanti))
+    oggetti = {}
+    for (inizio, n), (fine, _) in zip(posti, posti[1:] + [(dove, None)]):
+        corpo, testa = contenuto[inizio:fine], b"%d 0 obj\n" % n
+        assert corpo.startswith(testa) and corpo.endswith(b"\nendobj\n"), f"l'oggetto {n} non e' dove dice la tabella"
+        oggetti[n] = corpo[len(testa):-len(b"\nendobj\n")]
+    assert re.search(rb"trailer\n<< /Size %d /Root \d+ 0 R /Info \d+ 0 R /ID \[<[0-9A-F]{32}> <[0-9A-F]{32}>\] >>" % quanti,
+                     contenuto[dove:])
+    return oggetti
+
+
+def flusso_del_pdf(corpo: bytes) -> bytes:
+    lungo = int(re.search(rb"/Length (\d+)", corpo).group(1))
+    inizio = corpo.index(b">>\nstream\n") + len(b">>\nstream\n")
+    assert corpo[inizio + lungo:] == b"\nendstream", "la lunghezza del flusso non torna"
+    return zlib.decompress(corpo[inizio:inizio + lungo])
+
+
+def scritte_del_pdf(contenuto: bytes) -> list:
+    """Le scritte di ogni pagina, nell'ordine in cui sono disegnate, lette con le tabelle ToUnicode del PDF stesso
+    (come fa un lettore di PDF quando si copia o si cerca il testo)."""
+    oggetti = oggetti_del_pdf(contenuto)
+    risorse = re.search(rb"/Font << (.*?) >>", contenuto).group(1)
+    mappe = {}
+    for nome, n in re.findall(rb"/(F\d) (\d+) 0 R", risorse):
+        lettere = int(re.search(rb"/ToUnicode (\d+) 0 R", oggetti[int(n)]).group(1))
+        cmap = flusso_del_pdf(oggetti[lettere]).decode("ascii")
+        mappe[nome.decode()] = {int(g, 16): bytes.fromhex(u).decode("utf-16-be")
+                                for g, u in re.findall(r"<([0-9A-F]{4})> <([0-9A-F]+)>", cmap)}
+    pagine = []
+    for n in re.findall(rb"/Contents (\d+) 0 R", contenuto):
+        testo = flusso_del_pdf(oggetti[int(n)]).decode("latin-1")
+        pagine.append(["".join(mappe[f][int(codici[i:i + 4], 16)] for i in range(0, len(codici), 4))
+                       for f, codici in re.findall(r"/(F\d) [\d.]+ Tf 0 Tr [^<]*?<([0-9A-F]*)> Tj", testo)])
+    return pagine
+
+
+def scritte_dell_anteprima(pagine: list) -> list:
+    def dentro(cose):
+        for c in cose:
+            if c[0] == "T":
+                yield c[6]
+            elif c[0] == "G":
+                yield from dentro(c[5])
+    return [list(dentro(cose)) for cose in pagine]
+
+
+def finestra_per_il_verbale(inizio=INIZIO, persone=5, messaggi=30, seme=11):
+    """Una finestra di tre ore come la da' leggi_finestra(): persone che camminano, una che resta senza posizioni per
+    venti minuti, forme disegnate, chat con un'emoji, un messaggio su piu' righe e uno lunghissimo."""
+    caso = random.Random(seme)
+    nomi = ["UCL Varese", "VARESE 5", "Łukasz Dvořák", "Squadra cinofila", "I-EITC"]
+    tracce = []
+    for i in range(persone):
+        lat, lon, t, punti = 45.869 + i * 0.002, 8.766 + i * 0.003, inizio + 60 * i, []
+        while t < inizio + 3 * 3600:
+            if i == 1 and inizio + 3600 <= t < inizio + 4800:
+                t += 30
+                continue
+            lat, lon = lat + caso.uniform(-0.0003, 0.0004), lon + caso.uniform(-0.0004, 0.0004)
+            punti.append([t, round(lat, 6), round(lon, 6), 1000])
+            t += 30
+        tracce.append({"uid": f"ANDROID-{i}", "nome": nomi[i % len(nomi)], "tipo": "a-f-G-U-C",
+                       "squadra": "Cyan" if i % 2 else "", "ruolo": "Team Lead" if i == 0 else "", "punti": punti})
+    tracce.sort(key=lambda x: (x["nome"].lower(), x["uid"]))
+    oggetti = [{"uid": "z", "nome": "Zona A", "tipo": "u-d-f", "t": inizio + 900, "lat": 45.872, "lon": 8.760,
+                "forma": {"tipo": "poligono", "punti": [[45.875, 8.755], [45.876, 8.765], [45.870, 8.768]], "colore": "#ffff00"}},
+               {"uid": "c", "nome": "Cerchio", "tipo": "u-d-c-c", "t": inizio + 1200, "lat": 45.864, "lon": 8.774,
+                "forma": {"tipo": "cerchio", "raggio": 300.0, "raggio2": 300.0, "angolo": 0.0, "colore": "#ff0000"}},
+               {"uid": "m", "nome": "Ritrovamento", "tipo": "b-m-p-s-m", "t": inizio + 5600, "lat": 45.8665, "lon": 8.7712}]
+    testi = ["Arrivati al bivio, proseguiamo verso nord.", "Ok ricevuto 👍🏻 confermo",
+             "Serve l'elicottero?\nSì: il terreno è ripido."]
+    chat = [{"t": inizio + 100 + n * 300, "da": nomi[n % len(nomi)], "a": "", "testo": testi[n % len(testi)],
+             "stanza": "Squadra 2" if n % 4 == 0 else "All Chat Rooms"} for n in range(messaggi)]
+    chat.append({"t": inizio + 10500, "da": "UCL Varese", "a": "", "stanza": "All Chat Rooms",
+                 "testo": ("Messaggio molto lungo. " * 300).strip()})
+    return {"da": inizio, "a": inizio + 3 * 3600, "troncato": False, "conti": {}, "tracce": tracce, "oggetti": oggetti,
+            "chat": chat}
+
+
+class IlVerbale(unittest.TestCase):
+    """verbale.py: il PDF e l'anteprima, senza database."""
+
+    def fai(self, dati=None, **cose):
+        cose.setdefault("chi", "akadmin")
+        cose.setdefault("adesso", 1797112800)           # 12/12/2026 23:00 in Italia
+        cose.setdefault("versione", revisione.VERSIONE)
+        cose.setdefault("contorno", revisione.contorno)
+        return verbale.verbale(dati or finestra_per_il_verbale(), **cose)
+
+    def test_il_carattere(self):
+        regolare, grassetto = verbale.caratteri()
+        self.assertEqual((regolare.nome, grassetto.nome), ("AtkinsonHyperlegibleNext-Regular", "AtkinsonHyperlegibleNext-Bold"))
+        self.assertEqual((regolare.peso, grassetto.peso), (400, 700))
+        for lettera in "AZaz09àèéìòùÀÉ€°·–—…’“”ŁłřőșçñßĐ?":
+            self.assertIn(ord(lettera), regolare.mappa, lettera)
+            self.assertIn(ord(lettera), grassetto.mappa, lettera)
+        self.assertEqual(regolare.larghezza("Ciao", 10), sum(regolare.larghezze[regolare.glifo(c)] for c in "Ciao") / 100)
+        self.assertGreater(grassetto.larghezza("Ciao", 10), regolare.larghezza("Ciao", 10))
+        # quello che il carattere non ha: un "?" solo anche per un'emoji fatta di piu' pezzi
+        self.assertEqual(regolare.pulito("ok 👍🏻 👨\N{ZERO WIDTH JOINER}👩\N{ZERO WIDTH JOINER}👧 fine"), "ok ? ? fine")
+        self.assertEqual(regolare.pulito("Привет"), "?")
+        self.assertEqual(regolare.pulito("caffe\N{COMBINING ACUTE ACCENT}\tsubito\N{NO-BREAK SPACE}ora\x07"), "caffé subito ora")   # e + accento acuto = é
+        self.assertEqual(regolare.pulito("una\r\nriga\N{LINE SEPARATOR}due"), "una \nriga\ndue")
+
+    def test_ora_italiana(self):
+        cambi = [(1774745999, "01:59:59"), (1774746000, "03:00:00"),         # 29/3/2026: si va avanti di un'ora
+                 (1792889999, "02:59:59"), (1792890000, "02:00:00")]         # 25/10/2026: si torna indietro
+        for t, atteso in cambi:
+            self.assertEqual(verbale.ora(t), atteso, t)
+        self.assertEqual(verbale.data_lunga(INIZIO), "martedì 24 novembre 2026")
+        self.assertEqual(verbale.ora_breve(INIZIO), "09:00")
+        self.assertEqual(verbale.data_per_il_pdf(1797112800), "D:20261212230000+01'00'")
+        self.assertEqual(verbale.data_per_il_pdf(1790000000), "D:20260921161320+02'00'")
+        # la regola europea, che si usa dove mancano i dati dei fusi, da' le stesse ore dei dati dei fusi
+        if verbale._ROMA is not None:
+            for t in range(1704067200, 1956528000, 6 * 3600 + 7):       # dal 2024 al 2031, ogni sei ore e poco piu'
+                self.assertEqual(verbale.scarto_regola_europea(t), verbale.scarto_italiano(t), t)
+
+    def test_parole(self):
+        self.assertEqual(verbale.numero(2520), "2.520")
+        self.assertEqual(verbale.durata(3 * 3600), "3 ore")
+        self.assertEqual(verbale.durata(5400), "1 ora e 30 minuti")
+        self.assertEqual(verbale.durata(60), "1 minuto")
+        self.assertEqual(verbale.quanti(1, "messaggio", "messaggi"), "1 messaggio")
+
+    def test_gli_stessi_conti_della_pagina(self):
+        # come mostra() in pagina.js: ritmo 30 s -> buco di 180 s; un salto di 3 km non conta nel percorso
+        punti = [[INIZIO + 30 * n, 45.8 + 0.0001 * n, 8.8, None] for n in range(10)]
+        punti += [[INIZIO + 1000 + 30 * n, 45.8 + 0.0001 * n, 8.8, None] for n in range(10)]
+        punti += [[INIZIO + 1300, 45.83, 8.8, None]]
+        tr = verbale.tracce_per_la_carta([{"uid": "a", "nome": "A", "punti": punti}, {"uid": "b", "nome": "B", "punti": []}])
+        self.assertEqual(len(tr), 1)                                   # chi non ha posizioni resta fuori, come nella pagina
+        self.assertEqual(tr[0]["buco"], 180)
+        self.assertEqual(tr[0]["tratti"], [(INIZIO, INIZIO + 270), (INIZIO + 1000, INIZIO + 1300)])
+        self.assertAlmostEqual(tr[0]["km"], 18 * 0.0001 * math.pi / 180 * 6371, places=4)
+        self.assertEqual(tr[0]["colore"], verbale.COLORI[0])
+        lento = verbale.tracce_per_la_carta([{"uid": "c", "nome": "C", "punti": [[INIZIO + 600 * n, 45.8, 8.8, None] for n in range(5)]}])
+        self.assertEqual(lento[0]["buco"], 1800)                       # una radio che manda ogni 10 minuti
+        self.assertEqual(verbale.descrizione_della_forma({"tipo": "cerchio", "raggio": 1234.4}), "cerchio, raggio 1.234 m")
+        self.assertEqual(verbale.descrizione_della_forma(None), "segnaposto")
+
+    def test_il_pdf_e_ben_fatto(self):
+        scheda = {"nome": "Ricerca al Campo dei Fiori", "note": "Allertati alle 08:40.\n\nPersona ritrovata illesa.",
+                  "salvato_da": "akadmin", "salvato_il": INIZIO + 4 * 3600}
+        v = self.fai(scheda=scheda, segnalibri=[{"t": INIZIO + 5650, "testo": "Ritrovamento"}], canali=["Squadra"])
+        self.assertTrue(v.pdf.startswith(b"%PDF-1.7\n") and v.pdf.endswith(b"%%EOF\n"))
+        self.assertEqual(v.nome, "verbale-20261124-0900.pdf")
+        oggetti = oggetti_del_pdf(v.pdf)
+        self.assertIn(b"/Count %d" % len(v.pagine), v.pdf)
+        self.assertGreaterEqual(len(v.pagine), 3)
+        # i due caratteri sono dentro, interi, con la tabella per copiare il testo
+        caratteri = [c for c in oggetti.values() if c.startswith(b"<< /Type /Font /Subtype /Type0")]
+        self.assertEqual(len(caratteri), 2)
+        for corpo in oggetti.values():
+            if b"/Length1 " in corpo:
+                self.assertIn(flusso_del_pdf(corpo), [c.dati for c in verbale.caratteri()])
+        scritte = scritte_del_pdf(v.pdf)
+        tutto = "\n".join(" ".join(p) for p in scritte)
+        for atteso in ("VERBALE DELLA REVISIONE DELL'INTERVENTO", "Ricerca al Campo dei Fiori", "martedì 24 novembre 2026",
+                       "dalle 09:00 alle 12:00, ora italiana (3 ore)", "Squadra", "da akadmin il 24/11/2026 alle 13:00",
+                       "Allertati alle 08:40.", "Chi c'era", "Łukasz Dvořák", "Momenti segnati", "10:34:10", "Ritrovamento",
+                       "Oggetti messi sulla mappa", "zona, 3 vertici", "cerchio, raggio 300 m", "Ok ricevuto ? confermo",
+                       "Serve l'elicottero?", "Sì: il terreno è ripido.", "stanza: Squadra 2", "(segue)",
+                       "Come leggere questo verbale", f"Pagina 1 di {len(v.pagine)}", "con Revisione " + revisione.VERSIONE):
+            self.assertIn(atteso, tutto)
+        self.assertIn("09:59–10:20", tutto)                            # i venti minuti senza posizioni di VARESE 5
+        # l'anteprima e il PDF dicono la stessa cosa, nello stesso ordine
+        self.assertEqual(scritte, scritte_dell_anteprima(v.pagine))
+        anteprima = json.loads(json.dumps(v.anteprima()))
+        self.assertEqual(anteprima["foglio"], [verbale.LARGO, verbale.ALTO])
+        self.assertEqual(anteprima["pagine"], v.pagine)
+        # rifatto con gli stessi dati, e' lo stesso file byte per byte
+        self.assertEqual(self.fai(scheda=scheda, segnalibri=[{"t": INIZIO + 5650, "testo": "Ritrovamento"}],
+                                  canali=["Squadra"]).pdf, v.pdf)
+
+    def test_tutto_sta_dentro_la_pagina(self):
+        v = self.fai()
+        for n, cose in enumerate(v.pagine, 1):
+            for c in cose:                                           # quello dentro lo schizzo e' tagliato dal riquadro
+                if c[0] == "T":
+                    self.assertGreaterEqual(c[1], verbale.SINISTRA - 0.01, (n, c[6]))
+                    self.assertLessEqual(c[1] + c[7], verbale.LARGO - verbale.DESTRA + 0.5, (n, c[6]))
+                    self.assertGreater(c[2], verbale.SOPRA, (n, c[6]))
+                    self.assertLess(c[2], verbale.ALTO - 20, (n, c[6]))
+                elif c[0] in ("R", "G"):
+                    self.assertGreaterEqual(c[1], verbale.SINISTRA - 0.01)
+                    self.assertLessEqual(c[1] + c[3], verbale.LARGO - verbale.DESTRA + 0.01)
+                    self.assertLessEqual(c[2] + c[4], verbale.ALTO - verbale.SOTTO + 31)
+            testi = [c for c in cose if c[0] == "T" and c[2] < verbale.FONDO]
+            self.assertTrue(all(c[2] - 0.75 * c[3] >= verbale.SOPRA - 1 for c in testi), n)   # l'altezza delle maiuscole
+
+    def test_senza_niente_e_su_due_giorni(self):
+        vuoto = {"da": INIZIO + 13 * 3600, "a": INIZIO + 17 * 3600, "troncato": True, "conti": {},
+                 "tracce": [], "oggetti": [], "chat": []}
+        v = self.fai(vuoto)
+        tutto = " ".join(" ".join(p) for p in scritte_del_pdf(v.pdf))
+        for atteso in ("Intervento del 24 novembre 2026", "dalle 22:00 del 24/11 alle 02:00 del 25/11, ora italiana (4 ore)",
+                       "Nessuna posizione in questa finestra.", "Nessun messaggio in chat in questa finestra.",
+                       "Attenzione", "no: dati letti adesso dal TAK Server"):
+            self.assertIn(atteso, tutto)
+        self.assertNotIn("Schizzo dei percorsi", tutto)
+        self.assertEqual(len(v.pagine), 1)
+        self.assertEqual(v.nome, "verbale-20261124-2200.pdf")
+
+    def test_lo_schizzo_inquadra_chi_e_a_terra(self):
+        dati = finestra_per_il_verbale()
+        def riquadro(v):
+            return next(c for c in v.pagine[0] if c[0] == "G")
+        def scritte(v):
+            return " ".join(scritte_del_pdf(v.pdf)[0])
+        senza = self.fai(dati)
+        self.assertNotIn("escono dal disegno", scritte(senza))
+        # un elicottero che arriva da 30 km: il riquadro resta sulle squadre a terra, e la legenda lo dice
+        volo = [[INIZIO + 10 * n, 45.6 + 0.0009 * n, 8.5 + 0.001 * n, 2000] for n in range(300)]
+        dati["tracce"].append({"uid": "ICAO-300A1B", "nome": "I-EITC", "tipo": "a-f-A-C-H", "squadra": "", "ruolo": "", "punti": volo})
+        con = self.fai(dati)
+        self.assertEqual(riquadro(con)[1:5], riquadro(senza)[1:5])
+        self.assertIn("escono dal disegno", scritte(con))
+        # una posizione sbagliata del GPS, a 100 km, non sposta il riquadro
+        dati = finestra_per_il_verbale()
+        dati["tracce"][0]["punti"].insert(50, [INIZIO + 1501, 46.8, 9.9, None])
+        self.assertEqual(riquadro(self.fai(dati))[1:5], riquadro(senza)[1:5])
+        # solo un elicottero: si inquadra lui
+        solo = {"da": INIZIO, "a": INIZIO + 3600, "conti": {}, "oggetti": [], "chat": [],
+                "tracce": [{"uid": "ICAO-1", "nome": "I-EITC", "tipo": "a-f-A-C-H", "punti": volo}]}
+        self.assertNotIn("escono dal disegno", " ".join(scritte_del_pdf(self.fai(solo).pdf)[0]))
+
+    def test_tanti_messaggi(self):
+        dati = finestra_per_il_verbale(messaggi=verbale.MASSIMO_CHAT + 5)
+        v = self.fai(dati)
+        tutto = " ".join(" ".join(p) for p in scritte_del_pdf(v.pdf))
+        self.assertIn(f"Qui ci sono i primi {verbale.numero(verbale.MASSIMO_CHAT)} messaggi su "
+                      f"{verbale.numero(verbale.MASSIMO_CHAT + 6)}", tutto)
+
+
 class PattoConLoStack(unittest.TestCase):
     """Quello che takit-stack legge dalla pagina per sapere come sta (moduli/revisione/servizi/stato.py dello stack:
     l'ultima parte dell'installazione e il pulsante "Controlla la revisione"). I due programmi stanno in due repository:
@@ -424,8 +672,19 @@ class Pacchetto(unittest.TestCase):
             self.assertTrue(all(m.isfile() or m.isdir() for m in t.getmembers()))
             versione = t.extractfile("VERSIONE").read().decode().strip()
             formato = t.extractfile("FORMATO").read().decode().strip()
-        self.assertEqual(nomi, ["FORMATO", "LICENSE", "VERSIONE", "app/icona.svg", "app/pagina.css", "app/pagina.html",
-                                "app/pagina.js", "app/pg.py", "app/revisione.py", "utente.sql"])
+        self.assertEqual(nomi, ["FORMATO", "LICENSE", "VERSIONE", "app/AtkinsonHyperlegibleNext-Bold.ttf",
+                                "app/AtkinsonHyperlegibleNext-Regular.ttf", "app/OFL-AtkinsonHyperlegibleNext.txt",
+                                "app/icona.svg", "app/pagina.css", "app/pagina.html", "app/pagina.js", "app/pg.py",
+                                "app/revisione.py", "app/verbale.py", "utente.sql"])
+        # i limiti di moduli/revisione/servizi/scarica.py dello stack: nomi, quanti file, quanto grandi
+        with tarfile.open(os.path.join(fuori, "takit-revisione.tar.gz")) as t:
+            membri = t.getmembers()
+        self.assertLessEqual(len(membri), 60)
+        for m in membri:
+            if m.isfile():
+                self.assertRegex(m.name, r"^(FORMATO|LICENSE|VERSIONE|utente\.sql|app/[A-Za-z0-9][A-Za-z0-9._-]{0,60})$")
+                self.assertLessEqual(m.size, 2 * 1024 * 1024, m.name)
+        self.assertLessEqual(os.path.getsize(os.path.join(fuori, "takit-revisione.tar.gz")), 8 * 1024 * 1024)
         self.assertEqual((versione, formato), (revisione.VERSIONE, "1"))
         with open(os.path.join(fuori, "takit-revisione.tar.gz"), "rb") as f:
             impronta = hashlib.sha256(f.read()).hexdigest()
@@ -721,6 +980,52 @@ class ConIlDatabase(unittest.TestCase):
         self.assertEqual(self.chiedi(f"/api/interventi/{ident}", "DELETE", None, nostra)[0], 200)
         self.assertEqual(self.chiedi(f"/api/interventi/{ident}")[0], 404)
         self.assertEqual(self.chiedi("/api/interventi")[1]["interventi"], [])
+
+    def test_il_verbale_dalla_pagina(self):
+        nostra = {"X-Takit-Revisione": "1", "Content-Type": "application/json", "X-Authentik-Username": "akadmin"}
+        corpo = {"da": INIZIO + 5000, "a": INIZIO + 7000, "canali": [2], "segnalibri": [{"t": INIZIO + 5650, "testo": "Ritrovamento"}]}
+        # come per salvare: solo dalla nostra pagina
+        self.assertEqual(self.chiedi("/api/verbale", "POST", corpo, {"Content-Type": "application/json"})[0], 403)
+        self.assertEqual(self.chiedi("/api/verbale", "POST", corpo, dict(nostra, Origin="https://altro.example"))[0], 403)
+        self.assertEqual(self.chiedi("/api/verbale", "POST", dict(corpo, a=INIZIO + 4000), nostra)[0], 400)
+        codice, r, _ = self.chiedi("/api/verbale", "POST", corpo, nostra)
+        self.assertEqual(codice, 200, r)
+        self.assertEqual((r["nome"], r["titolo"], r["foglio"]), ("verbale-20261124-1023.pdf", "Intervento del 24 novembre 2026",
+                                                                 [verbale.LARGO, verbale.ALTO]))
+        documento = base64.b64decode(r["pdf"])
+        self.assertTrue(documento.startswith(b"%PDF-1.7\n"))
+        self.assertEqual(scritte_del_pdf(documento), scritte_dell_anteprima(r["pagine"]))
+        tutto = " ".join(" ".join(p) for p in scritte_del_pdf(documento))
+        for atteso in ("dalle 10:23 alle 10:56", "Canali Squadra", "da akadmin", "UCL Varese", "VARESE 5", "Ritrovamento",
+                       "10:34:10", "Schizzo dei percorsi"):
+            self.assertIn(atteso, tutto)
+        # un intervento salvato: il verbale usa la copia salvata, con il suo nome e le sue note, anche quando il TAK
+        # Server ha gia' cancellato tutto
+        codice, scheda, _ = self.chiedi("/api/interventi", "POST", dict(corpo, nome="Ricerca al Sacro Monte", note="Allertati dal 112."), nostra)
+        self.assertEqual(codice, 201, scheda)
+        self.db.psql("CREATE TABLE da_parte_v AS SELECT * FROM cot_router; CREATE TABLE da_parte_v_chat AS SELECT * FROM cot_router_chat; "
+                     "DELETE FROM cot_router; DELETE FROM cot_router_chat;")
+        try:
+            codice, r, _ = self.chiedi("/api/verbale", "POST", {"intervento": scheda["id"], "segnalibri": []}, nostra)
+            self.assertEqual(codice, 200, r)
+            tutto = " ".join(" ".join(p) for p in scritte_del_pdf(base64.b64decode(r["pdf"])))
+            for atteso in ("Ricerca al Sacro Monte", "Allertati dal 112.", "Salvato da akadmin", "UCL Varese"):
+                self.assertIn(atteso, tutto)
+            self.assertNotIn("Momenti segnati", tutto)                    # i segnalibri sono quelli che manda la pagina
+            codice, r, _ = self.chiedi("/api/verbale", "POST", {"intervento": scheda["id"]}, nostra)
+            self.assertIn("Momenti segnati", " ".join(" ".join(p) for p in scritte_del_pdf(base64.b64decode(r["pdf"]))))
+        finally:
+            self.db.psql("INSERT INTO cot_router SELECT * FROM da_parte_v; INSERT INTO cot_router_chat SELECT * FROM da_parte_v_chat; "
+                         "DROP TABLE da_parte_v; DROP TABLE da_parte_v_chat;")
+            self.chiedi(f"/api/interventi/{scheda['id']}", "DELETE", None, nostra)
+        for no in ("20260101-0000-deadbeef", ["x"], "../../etc/passwd"):
+            self.assertEqual(self.chiedi("/api/verbale", "POST", {"intervento": no}, nostra)[0], 404, no)
+        # il carattere dell'anteprima si scarica dalla pagina stessa
+        for nome in verbale.FILE_DEI_CARATTERI:
+            codice, dati, testa = self.chiedi("/caratteri/" + nome)
+            self.assertEqual((codice, testa["Content-Type"]), (200, "font/ttf"))
+            self.assertEqual(dati[:4], b"\x00\x01\x00\x00")
+        self.assertIn("font-src 'self'", self.chiedi("/")[2]["Content-Security-Policy"])
 
     def test_con_il_database_spento_la_pagina_lo_dice(self):
         spenta = revisione.Impostazioni({"REVISIONE_DB_INDIRIZZO": "127.0.0.1", "REVISIONE_DB_PORTA": str(porta_libera()),

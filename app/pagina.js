@@ -63,7 +63,8 @@ function daItalia(data, orario) {            // "2026-11-24", "09:30" in Italia 
 // --- stato ---------------------------------------------------------------------------------------------------
 const S = {
   dati: null, salvato: null, segni: [], t: 0, va: false, velocita: 30, scia: 1800,
-  nascosti: new Set(), scelto: null, canaliScelti: new Set(), canali: [], carta: 0, statoServer: null, sporco: false
+  nascosti: new Set(), scelto: null, canaliScelti: new Set(), canali: [], carta: 0, statoServer: null, sporco: false,
+  canaliCaricati: []          // i canali della finestra caricata (quelli scelti dopo valgono dal prossimo "Carica")
 };
 
 async function chiedi(percorso, metodo, corpo) {
@@ -85,7 +86,10 @@ function avvisa(testo, errore) {
 }
 
 // --- la mappa ------------------------------------------------------------------------------------------------
-const M = { tela: $("mappa"), lat: 45.86, lon: 8.80, z: 12, larga: 0, alta: 0, tessere: new Map(), trascina: null, dita: new Map(), pizzico: 0 };
+// M.z non e' per forza un numero intero: lo zoom segue il gesto (rotella, trackpad, dita) un po' alla volta.
+// Le tessere si prendono dal livello intero piu' vicino e si disegnano un po' piu' grandi o piu' piccole.
+const M = { tela: $("mappa"), lat: 45.86, lon: 8.80, z: 12, larga: 0, alta: 0, tessere: new Map(), trascina: null, dita: new Map(), pizzico: null, gesto: null };
+const Z_MINIMO = 3, Z_MASSIMO = 19;
 const mondo = (z) => 256 * Math.pow(2, z);
 const xDi = (lon, z) => (lon + 180) / 360 * mondo(z);
 function yDi(lat, z) {
@@ -105,24 +109,40 @@ function misura(tela) {
   c.setTransform(d, 0, 0, d, 0, 0);
   return [c, larga, alta];
 }
-function tessera(z, x, y) {
+function tessera(z, x, y, scarica) {          // scarica === false: solo se e' gia' arrivata, senza chiederla
   const carta = CARTE[S.carta];
-  if (!carta.indirizzo) return null;
+  if (!carta.indirizzo || z < 0) return null;
   const n = Math.pow(2, z);
   if (y < 0 || y >= n) return null;
   x = ((x % n) + n) % n;
   const chiave = S.carta + "/" + z + "/" + x + "/" + y;
   let t = M.tessere.get(chiave);
-  if (!t) {
-    if (M.tessere.size > 400) M.tessere.clear();
+  if (t) { M.tessere.delete(chiave); M.tessere.set(chiave, t); }   // l'ultima usata va in fondo: si buttano le piu' vecchie
+  else {
+    if (scarica === false) return null;
     t = new Image();
     t.referrerPolicy = "no-referrer";
     t.onload = () => { t.pronta = true; ridisegna(); };
     t.onerror = () => { t.rotta = true; };
     t.src = carta.indirizzo(z, x, y);
     M.tessere.set(chiave, t);
+    if (M.tessere.size > 600) for (const k of M.tessere.keys()) { M.tessere.delete(k); if (M.tessere.size <= 500) break; }
   }
   return t.pronta ? t : null;
+}
+// Una tessera non ancora arrivata: intanto si disegna quella del livello sopra (ingrandita) o le quattro del livello
+// sotto (rimpicciolite), se ci sono gia'. Cosi' durante lo zoom la carta non lampeggia.
+function sostituta(c, z, x, y, px, py, lato) {
+  for (let su = 1; su <= 3; su++) {
+    const k = Math.pow(2, su), xs = Math.floor(x / k), ys = Math.floor(y / k), t = tessera(z - su, xs, ys, false);
+    if (t) { const pezzo = 256 / k; c.drawImage(t, (x - xs * k) * pezzo, (y - ys * k) * pezzo, pezzo, pezzo, px, py, lato + 0.5, lato + 0.5); return true; }
+  }
+  let messe = 0;
+  for (let i = 0; i < 4; i++) {
+    const t = tessera(z + 1, 2 * x + (i & 1), 2 * y + (i >> 1), false);
+    if (t) { c.drawImage(t, px + (i & 1) * lato / 2, py + (i >> 1) * lato / 2, lato / 2 + 0.5, lato / 2 + 0.5); messe++; }
+  }
+  return messe > 0;
 }
 function indiceFino(punti, t) {              // l'ultimo punto con orario <= t (-1 se nessuno)
   let a = 0, b = punti.length - 1, r = -1;
@@ -143,7 +163,7 @@ function disegnaMappa() {
   const [c, larga, alta] = misura(M.tela);
   M.larga = larga; M.alta = alta;
   c.fillStyle = K.scuro; c.fillRect(0, 0, larga, alta);
-  const z = Math.min(M.z, CARTE[S.carta].massimo), scala = Math.pow(2, M.z - z);
+  const z = Math.max(0, Math.min(CARTE[S.carta].massimo, Math.round(M.z))), scala = Math.pow(2, M.z - z);
   const cx = xDi(M.lon, z), cy = yDi(M.lat, z), lato = 256 * scala;
   const x0 = Math.floor((cx - larga / 2 / scala) / 256), x1 = Math.floor((cx + larga / 2 / scala) / 256);
   const y0 = Math.floor((cy - alta / 2 / scala) / 256), y1 = Math.floor((cy + alta / 2 / scala) / 256);
@@ -151,7 +171,7 @@ function disegnaMappa() {
     const px = (x * 256 - cx) * scala + larga / 2, py = (y * 256 - cy) * scala + alta / 2;
     const t = tessera(z, x, y);
     if (t) c.drawImage(t, px, py, lato + 0.5, lato + 0.5);
-    else { c.strokeStyle = K.griglia; c.strokeRect(px, py, lato, lato); }
+    else if (!CARTE[S.carta].indirizzo || !sostituta(c, z, x, y, px, py, lato)) { c.strokeStyle = K.griglia; c.strokeRect(px, py, lato, lato); }
   }
   if (CARTE[S.carta].indirizzo) { c.fillStyle = "rgba(15,18,22,.28)"; c.fillRect(0, 0, larga, alta); }
   if (!S.dati) return;
@@ -250,31 +270,46 @@ function inquadra() {
   }
   ridisegna();
 }
-function zoom(passo, px, py) {
-  const z = Math.max(3, Math.min(19, M.z + passo));
-  if (z === M.z) return;
-  if (px === undefined) { px = M.larga / 2; py = M.alta / 2; }
+// Porta lo zoom a z (anche non intero) tenendo fermo il punto della mappa che sta in (px, py) sullo schermo.
+function zoomA(z, px, py) {
+  z = Math.max(Z_MINIMO, Math.min(Z_MASSIMO, z));
+  if (!Number.isFinite(z) || Math.abs(z - M.z) < 1e-6) return;
+  if (px === undefined || !Number.isFinite(px)) { px = M.larga / 2; py = M.alta / 2; }
   const lon = lonDi(xDi(M.lon, M.z) + px - M.larga / 2, M.z), lat = latDi(yDi(M.lat, M.z) + py - M.alta / 2, M.z);
   M.z = z;
   M.lon = lonDi(xDi(lon, z) - (px - M.larga / 2), z); M.lat = latDi(yDi(lat, z) - (py - M.alta / 2), z);
   ridisegna();
 }
+// I pulsanti + e −: un livello alla volta, fino al prossimo livello intero (dove le tessere sono nitide).
+function zoom(passo, px, py) { zoomA(passo > 0 ? Math.floor(M.z + 1e-6) + passo : Math.ceil(M.z - 1e-6) + passo, px, py); }
 function posto(e, tela) { const r = tela.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+// Quanti pixel vale un giro di rotella: alcuni browser contano a righe o a pagine.
+function pixelDellaRotella(e) { return e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1); }
+function inizioPizzico() {                     // due dita: si ricorda dove erano e il punto della mappa in mezzo
+  const [p, q] = [...M.dita.values()], mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2;
+  M.pizzico = { d: Math.max(10, Math.hypot(p[0] - q[0], p[1] - q[1])), z: M.z,
+    lon: lonDi(xDi(M.lon, M.z) + mx - M.larga / 2, M.z), lat: latDi(yDi(M.lat, M.z) + my - M.alta / 2, M.z) };
+  M.trascina = null;
+}
 M.tela.addEventListener("pointerdown", (e) => {
   M.tela.setPointerCapture(e.pointerId);
-  M.dita.set(e.pointerId, posto(e, M.tela));
-  if (M.dita.size === 1) M.trascina = { x: e.clientX, y: e.clientY, cx: xDi(M.lon, M.z), cy: yDi(M.lat, M.z), mosso: false };
-  else if (M.dita.size === 2) { const [p, q] = [...M.dita.values()]; M.pizzico = Math.hypot(p[0] - q[0], p[1] - q[1]); M.trascina = null; }
+  const [x, y] = posto(e, M.tela);
+  M.dita.set(e.pointerId, [x, y]);
+  if (M.dita.size === 1) M.trascina = { x, y, cx: xDi(M.lon, M.z), cy: yDi(M.lat, M.z), mosso: false };
+  else if (M.dita.size === 2) inizioPizzico();
 });
 M.tela.addEventListener("pointermove", (e) => {
   if (!M.dita.has(e.pointerId)) return;
-  M.dita.set(e.pointerId, posto(e, M.tela));
-  if (M.dita.size === 2 && M.pizzico) {
-    const [p, q] = [...M.dita.values()], ora2 = Math.hypot(p[0] - q[0], p[1] - q[1]);
-    if (ora2 > M.pizzico * 1.5) { zoom(1, (p[0] + q[0]) / 2, (p[1] + q[1]) / 2); M.pizzico = ora2; }
-    else if (ora2 < M.pizzico / 1.5) { zoom(-1, (p[0] + q[0]) / 2, (p[1] + q[1]) / 2); M.pizzico = ora2; }
+  const [x, y] = posto(e, M.tela);
+  M.dita.set(e.pointerId, [x, y]);
+  if (M.dita.size >= 2 && M.pizzico) {          // pizzico con le dita: la mappa segue le dita, si allarga quanto loro
+    const [p, q] = [...M.dita.values()], mx = (p[0] + q[0]) / 2, my = (p[1] + q[1]) / 2, P = M.pizzico;
+    const z = Math.max(Z_MINIMO, Math.min(Z_MASSIMO, P.z + Math.log2(Math.max(10, Math.hypot(p[0] - q[0], p[1] - q[1])) / P.d)));
+    M.z = z;
+    M.lon = lonDi(xDi(P.lon, z) - (mx - M.larga / 2), z); M.lat = latDi(yDi(P.lat, z) - (my - M.alta / 2), z);
+    ridisegna();
   } else if (M.trascina) {
-    const dx = e.clientX - M.trascina.x, dy = e.clientY - M.trascina.y;
+    const dx = x - M.trascina.x, dy = y - M.trascina.y;
     if (Math.abs(dx) + Math.abs(dy) > 4) M.trascina.mosso = true;
     M.lon = lonDi(M.trascina.cx - dx, M.z); M.lat = latDi(M.trascina.cy - dy, M.z);
     ridisegna();
@@ -283,7 +318,12 @@ M.tela.addEventListener("pointermove", (e) => {
 function ditoSu(e) {
   const era = M.trascina;
   M.dita.delete(e.pointerId);
-  if (M.dita.size < 2) M.pizzico = 0;
+  if (M.dita.size >= 2) inizioPizzico();
+  else if (M.pizzico) {                         // da due dita a una: si continua a spostare con quella che resta
+    M.pizzico = null;
+    const resta = [...M.dita.values()][0];
+    M.trascina = resta ? { x: resta[0], y: resta[1], cx: xDi(M.lon, M.z), cy: yDi(M.lat, M.z), mosso: true } : null;
+  }
   if (M.dita.size === 0) M.trascina = null;
   if (e.type === "pointerup" && era && !era.mosso && M.bersagli) {          // un tocco: scegli chi c'e' sotto
     const [x, y] = posto(e, M.tela);
@@ -294,7 +334,28 @@ function ditoSu(e) {
 }
 M.tela.addEventListener("pointerup", ditoSu);
 M.tela.addEventListener("pointercancel", ditoSu);
-M.tela.addEventListener("wheel", (e) => { e.preventDefault(); const [x, y] = posto(e, M.tela); zoom(e.deltaY < 0 ? 1 : -1, x, y); }, { passive: false });
+// Rotella e trackpad. Un pizzico sul trackpad arriva come rotella con Ctrl (Chrome, Edge, Firefox), con deltaY uguale a
+// -100 volte il logaritmo di quanto si allargano le dita: la mappa si ingrandisce esattamente quanto le dita. Una
+// rotella vera, o due dita che scorrono sul trackpad: mezzo livello ogni 100 pixel. Mai piu' di un livello per volta.
+M.tela.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const [x, y] = posto(e, M.tela), px = pixelDellaRotella(e);
+  const passo = e.ctrlKey ? -px / (100 * Math.LN2) : -px / 200;
+  zoomA(M.z + Math.max(-1, Math.min(1, passo)), x, y);
+}, { passive: false });
+// Safari sul Mac: il pizzico del trackpad arriva come "gesture", con la scala rispetto all'inizio del gesto.
+// Su iPhone e iPad le dita arrivano gia' come pointer (sopra): li' il gesto si ignora.
+M.tela.addEventListener("gesturestart", (e) => {
+  e.preventDefault();
+  if (M.dita.size) return;
+  const [x, y] = Number.isFinite(e.clientX) ? posto(e, M.tela) : [M.larga / 2, M.alta / 2];
+  M.gesto = { z: M.z, x, y };
+});
+M.tela.addEventListener("gesturechange", (e) => {
+  e.preventDefault();
+  if (M.gesto && e.scale > 0 && !M.dita.size) zoomA(M.gesto.z + Math.log2(e.scale), M.gesto.x, M.gesto.y);
+});
+M.tela.addEventListener("gestureend", (e) => { e.preventDefault(); M.gesto = null; });
 $("piu").addEventListener("click", () => zoom(1));
 $("meno").addEventListener("click", () => zoom(-1));
 $("centra").addEventListener("click", inquadra);
@@ -304,7 +365,8 @@ function scriviFonte() { $("mappa-fonte").textContent = CARTE[S.carta].fonte; $(
 // --- la linea del tempo ----------------------------------------------------------------------------------------
 // Si puo' ingrandire: T.v0 e T.v1 sono l'inizio e la fine del pezzo che si vede. La striscia in cima e' tutta la
 // finestra caricata, con dentro il pezzo in vista: quando e' ingrandita, trascinandola ci si sposta.
-const T = { tela: $("tempo"), margine: 150, riga: 22, su: 14, cima: 58, larga: 0, righe: [], trascina: null, v0: 0, v1: 1 };
+const T = { tela: $("tempo"), margine: 150, riga: 22, su: 14, cima: 58, larga: 0, righe: [], trascina: null, v0: 0, v1: 1,
+  dita: new Map(), pizzico: null, gesto: null };
 const MINIMO_IN_VISTA = 120;                   // secondi: piu' di cosi' non si ingrandisce
 const largoUtile = () => Math.max(1, T.larga - T.margine - 10);
 function xDelTempo(t) { return T.margine + (t - T.v0) / (T.v1 - T.v0) * largoUtile(); }
@@ -404,6 +466,16 @@ function conLaStriscia(x) {                      // sposta il pezzo in vista: il
 T.tela.addEventListener("pointerdown", (e) => {
   if (!S.dati) return;
   const [x, y] = posto(e, T.tela);
+  if (e.pointerType === "touch") {               // due dita sulla linea del tempo: la si allarga e la si stringe
+    T.dita.set(e.pointerId, x);
+    if (T.dita.size === 2) {
+      const [p, q] = [...T.dita.values()];
+      T.pizzico = { d: Math.max(20, Math.abs(p - q)), durata: T.v1 - T.v0, t: tempoDaX((p + q) / 2) };
+      T.trascina = "pizzico";
+      T.tela.setPointerCapture(e.pointerId);
+      return;
+    }
+  }
   if (x < T.margine - 4) {                       // un tocco sul nome: sceglilo
     const i = Math.floor((y - T.cima) / T.riga);
     if (y >= T.cima && T.righe[i]) scegli(T.righe[i].uid === S.scelto ? null : T.righe[i].uid);
@@ -416,16 +488,42 @@ T.tela.addEventListener("pointerdown", (e) => {
 T.tela.addEventListener("pointermove", (e) => {
   if (!T.trascina) return;
   const [x] = posto(e, T.tela);
-  if (T.trascina === "vista") conLaStriscia(x); else vaiA(tempoDaX(x));
+  if (T.trascina === "pizzico") {                // l'istante che era in mezzo alle dita resta in mezzo alle dita
+    if (!T.dita.has(e.pointerId)) return;
+    T.dita.set(e.pointerId, x);
+    if (T.dita.size < 2) return;
+    const [p, q] = [...T.dita.values()], nuova = durataAmmessa(T.pizzico.durata * T.pizzico.d / Math.max(20, Math.abs(p - q)));
+    vista(T.pizzico.t - Math.max(0, Math.min(1, ((p + q) / 2 - T.margine) / largoUtile())) * nuova, nuova);
+  } else if (T.trascina === "vista") conLaStriscia(x); else vaiA(tempoDaX(x));
 });
-T.tela.addEventListener("pointerup", () => { T.trascina = null; });
-T.tela.addEventListener("pointercancel", () => { T.trascina = null; });
-T.tela.addEventListener("wheel", (e) => {        // Ctrl + rotella: ingrandisce; Maiusc + rotella, o di lato: scorre
+function ditoViaDalTempo(e) {
+  T.dita.delete(e.pointerId);
+  if (T.trascina !== "pizzico" || T.dita.size === 0) { T.trascina = null; T.pizzico = null; }
+}
+T.tela.addEventListener("pointerup", ditoViaDalTempo);
+T.tela.addEventListener("pointercancel", ditoViaDalTempo);
+// Ctrl (o Cmd) + rotella, o il pizzico sul trackpad: ingrandisce quanto il gesto (come la mappa), al massimo una volta e
+// mezza per giro. Maiusc + rotella, o di lato: scorre.
+T.tela.addEventListener("wheel", (e) => {
   if (!S.dati) return;
   const d = T.v1 - T.v0;
-  if (e.ctrlKey || e.metaKey) { e.preventDefault(); ingrandisci(e.deltaY < 0 ? 1.5 : 1 / 1.5, tempoDaX(posto(e, T.tela)[0])); }
-  else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) { e.preventDefault(); vista(T.v0 + (e.deltaX || e.deltaY) / largoUtile() * d, d); }
+  if (e.ctrlKey || e.metaKey) {
+    e.preventDefault();
+    ingrandisci(Math.max(1 / 1.5, Math.min(1.5, Math.exp(-pixelDellaRotella(e) / 100))), tempoDaX(posto(e, T.tela)[0]));
+  } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) { e.preventDefault(); vista(T.v0 + (e.deltaX || e.deltaY) / largoUtile() * d, d); }
 }, { passive: false });
+T.tela.addEventListener("gesturestart", (e) => {   // Safari sul Mac
+  e.preventDefault();
+  if (!S.dati || T.dita.size) return;
+  T.gesto = { scala: 1, t: tempoDaX(Number.isFinite(e.clientX) ? posto(e, T.tela)[0] : T.margine + largoUtile() / 2) };
+});
+T.tela.addEventListener("gesturechange", (e) => {
+  e.preventDefault();
+  if (!T.gesto || !(e.scale > 0) || T.dita.size) return;
+  ingrandisci(e.scale / T.gesto.scala, T.gesto.t);
+  T.gesto.scala = e.scale;
+});
+T.tela.addEventListener("gestureend", (e) => { e.preventDefault(); T.gesto = null; });
 $("t-piu").addEventListener("click", () => ingrandisci(2));
 $("t-meno").addEventListener("click", () => ingrandisci(0.5));
 $("t-tutto").addEventListener("click", () => { if (S.dati) vista(S.dati.da, S.dati.a - S.dati.da); });
@@ -583,7 +681,7 @@ function mostra(dati, salvato) {
   $("salva").textContent = salvato ? "Nome e note…" : "Salva…";
   const k = $("kmz");
   k.hidden = false;
-  k.href = salvato ? "/api/interventi/" + salvato.id + ".kmz" : "/api/finestra.kmz?da=" + dati.da + "&a=" + dati.a + "&canali=" + [...S.canaliScelti].join(",");
+  k.href = salvato ? "/api/interventi/" + salvato.id + ".kmz" : "/api/finestra.kmz?da=" + dati.da + "&a=" + dati.a + "&canali=" + S.canaliCaricati.join(",");
   const c = dati.conti || {};
   $("riepilogo").textContent = (salvato ? "Intervento salvato: " + salvato.nome + " · " : "") + giorno(dati.da) + " " + oraBreve(dati.da) + "–" + oraBreve(dati.a) +
     " · " + dati.tracce.length + (dati.tracce.length === 1 ? " nominativo" : " nominativi") + " · " + (c.punti || 0) + " posizioni · " + dati.chat.length + " messaggi" +
@@ -599,9 +697,10 @@ $("scelta").addEventListener("submit", async (e) => {
   let da = daItalia(g, dalle), a = daItalia(g, alle);
   if (a <= da) a += 86400;                        // "dalle 22 alle 02": finisce il giorno dopo
   $("carica").disabled = true; avvisa("Leggo il database del TAK Server…");
+  const canali = [...S.canaliScelti];
   try {
-    const dati = await chiedi("/api/finestra?da=" + da + "&a=" + a + "&canali=" + [...S.canaliScelti].join(","));
-    avvisa(""); mostra(dati, null);
+    const dati = await chiedi("/api/finestra?da=" + da + "&a=" + a + "&canali=" + canali.join(","));
+    avvisa(""); S.canaliCaricati = canali; mostra(dati, null);
   } catch (errore) { avvisa(errore.message, true); }
   $("carica").disabled = false;
 });
@@ -672,7 +771,7 @@ $("s-conferma").addEventListener("click", async () => {
   try {
     if (S.salvato) S.salvato = await chiedi("/api/interventi/" + S.salvato.id, "PUT", { nome, note, segnalibri: S.segni });
     else {
-      const scheda = await chiedi("/api/interventi", "POST", { nome, note, da: S.dati.da, a: S.dati.a, canali: [...S.canaliScelti], segnalibri: S.segni });
+      const scheda = await chiedi("/api/interventi", "POST", { nome, note, da: S.dati.da, a: S.dati.a, canali: S.canaliCaricati, segnalibri: S.segni });
       const d = await chiedi("/api/interventi/" + scheda.id);
       const t = S.t; mostra(d, d.salvato); vaiA(t);
     }
@@ -695,30 +794,87 @@ function confermaSegno() {
 $("g-conferma").addEventListener("click", confermaSegno);
 $("g-testo").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); confermaSegno(); } });
 
-// --- il verbale: un testo da scaricare ------------------------------------------------------------------------
-$("verbale").addEventListener("click", () => {
-  const d = S.dati, r = [];
-  r.push("# " + (S.salvato ? S.salvato.nome : "Revisione dell'intervento"), "");
-  r.push("- Giorno: " + giorno(d.da), "- Orario: dalle " + oraBreve(d.da) + " alle " + oraBreve(d.a) + " (ora italiana)",
-    "- Canali: " + ((d.canali || []).join(", ") || "tutti"));
-  if (S.salvato) r.push("- Salvato da " + S.salvato.salvato_da + " il " + giorno(S.salvato.salvato_il));
-  if (S.salvato && S.salvato.note) r.push("", "## Note", "", S.salvato.note);
-  r.push("", "## Chi c'era", "", "| Nominativo | Prima posizione | Ultima posizione | Percorso | Tratti senza posizioni |", "|---|---|---|---|---|");
-  for (const tr of d.tracce) {
-    const buchi = tr.tratti.slice(1).map((x, i) => oraBreve(tr.tratti[i][1]) + "–" + oraBreve(x[0])).join(", ") || "nessuno";
-    r.push("| " + tr.nome.replace(/\|/g, "/") + " | " + ora(tr.punti[0][0]) + " | " + ora(tr.punti[tr.punti.length - 1][0]) + " | " + tr.km.toFixed(1) + " km | " + buchi + " |");
+// --- il verbale: prima l'anteprima, poi il PDF ------------------------------------------------------------------
+// Il programma fa il PDF e, nella stessa risposta, le sue pagine come elenco di cose da disegnare (vedi verbale.py):
+// qui si disegnano in SVG, e "Scarica il PDF" salva proprio il file che si e' guardato.
+const SVG = "http://www.w3.org/2000/svg";
+const V = { indirizzo: null, nome: "", giro: 0, tagli: 0 };
+function svg(tipo, cose) {
+  const e = document.createElementNS(SVG, tipo);
+  for (const [k, v] of Object.entries(cose || {})) if (v !== null && v !== undefined) e.setAttribute(k, String(v));
+  return e;
+}
+function disegnaCose(dove, cose) {
+  for (const c of cose) {
+    if (c[0] === "T") {                          // ["T", x, y, corpo, grassetto, colore, testo, larghezza, alone]
+      const t = svg("text", { x: c[1], y: c[2], "font-size": c[3], "font-weight": c[4] ? 700 : 400, fill: c[5],
+        textLength: c[7] > 0 ? c[7] : null, lengthAdjust: c[7] > 0 ? "spacingAndGlyphs" : null });
+      if (c[8]) for (const [k, v] of [["stroke", "#FFFFFF"], ["stroke-width", 2 * c[8]], ["stroke-linejoin", "round"], ["paint-order", "stroke"]]) t.setAttribute(k, String(v));
+      t.textContent = c[6];
+      dove.append(t);
+    } else if (c[0] === "R") {                   // ["R", x, y, larga, alta, riempimento, bordo, spessore]
+      dove.append(svg("rect", { x: c[1], y: c[2], width: c[3], height: c[4], fill: c[5] || "none", stroke: c[6], "stroke-width": c[6] ? c[7] : null }));
+    } else if (c[0] === "P") {                   // ["P", [x0, y0, ...], bordo, spessore, chiusa, riempimento, opacita]
+      const punti = [];
+      for (let i = 0; i + 1 < c[1].length; i += 2) punti.push(c[1][i] + "," + c[1][i + 1]);
+      dove.append(svg(c[4] ? "polygon" : "polyline", { points: punti.join(" "), fill: c[5] || "none", "fill-opacity": c[5] && c[6] < 1 ? c[6] : null,
+        stroke: c[2], "stroke-width": c[2] ? c[3] : null, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    } else if (c[0] === "C") {                   // ["C", x, y, raggio, riempimento, bordo, spessore]
+      dove.append(svg("circle", { cx: c[1], cy: c[2], r: c[3], fill: c[4] || "none", stroke: c[5], "stroke-width": c[5] ? c[6] : null }));
+    } else if (c[0] === "G") {                   // ["G", x, y, larga, alta, [cose]]: si vede solo dentro il rettangolo
+      const id = "verbale-taglio-" + (++V.tagli), taglio = svg("clipPath", { id }), gruppo = svg("g", { "clip-path": "url(#" + id + ")" });
+      taglio.append(svg("rect", { x: c[1], y: c[2], width: c[3], height: c[4] }));
+      dove.append(taglio, gruppo);
+      disegnaCose(gruppo, c[5]);
+    }
   }
-  if (d.oggetti.length) { r.push("", "## Oggetti messi sulla mappa", ""); for (const o of d.oggetti) r.push("- " + ora(o.t) + " " + o.nome + (o.forma ? " [" + nomeDellaForma(o.forma) + "]" : "") + " (" + o.lat.toFixed(5) + ", " + o.lon.toFixed(5) + ")"); }
-  if (S.segni.length) { r.push("", "## Momenti segnati", ""); for (const g of S.segni) r.push("- " + ora(g.t) + " " + (g.testo || "")); }
-  r.push("", "## Chat", "");
-  if (!d.chat.length) r.push("Nessun messaggio.");
-  for (const m of d.chat) r.push("- " + ora(m.t) + " **" + m.da + "**" + (m.stanza && m.stanza !== "All Chat Rooms" ? " (" + m.stanza + ")" : "") + ": " + m.testo.replace(/\s+/g, " "));
-  r.push("", "_Scritto dalla pagina Revisione di takit. Orari del TAK Server, in ora italiana._", "");
-  const p = pezzi(d.da), a = el("a", { download: "verbale-" + p.year + p.month + p.day + "-" + p.hour + p.minute + ".md" });
-  a.href = URL.createObjectURL(new Blob([r.join("\n")], { type: "text/markdown;charset=utf-8" }));
+}
+function lasciaIlPdf() {                         // il file del verbale di prima non serve piu' (dopo un po': lo si sta forse salvando)
+  if (V.indirizzo) { const vecchio = V.indirizzo; setTimeout(() => URL.revokeObjectURL(vecchio), 15000); }
+  V.indirizzo = null;
+}
+async function apriVerbale() {
+  if (!S.dati) return;
+  avvia(false);
+  const giro = ++V.giro, pagine = $("v-pagine");
+  lasciaIlPdf(); svuota(pagine);
+  $("v-scarica").disabled = true; $("v-errore").hidden = true;
+  $("v-stato").textContent = "Preparo il verbale…";
+  $("d-verbale").showModal();
+  if (document.fonts) for (const peso of ["400", "700"]) document.fonts.load(peso + " 12px 'Atkinson Verbale'").catch(() => {});
+  const richiesta = S.salvato ? { intervento: S.salvato.id, segnalibri: S.segni }
+    : { da: S.dati.da, a: S.dati.a, canali: S.canaliCaricati, segnalibri: S.segni };
+  try {
+    const r = await chiedi("/api/verbale", "POST", richiesta);
+    if (giro !== V.giro || !$("d-verbale").open) return;      // nel frattempo la finestra e' stata chiusa o riaperta
+    const byte = Uint8Array.from(atob(r.pdf), (c) => c.charCodeAt(0));
+    V.indirizzo = URL.createObjectURL(new Blob([byte], { type: "application/pdf" }));
+    V.nome = r.nome;
+    const [larga, alta] = r.foglio;
+    r.pagine.forEach((cose, i) => {
+      const foglio = svg("svg", { viewBox: "0 0 " + larga + " " + alta, class: "v-pagina", role: "img", "aria-label": "Pagina " + (i + 1) + " di " + r.pagine.length });
+      foglio.append(svg("rect", { x: 0, y: 0, width: larga, height: alta, fill: "#FFFFFF" }));
+      disegnaCose(foglio, cose);
+      pagine.append(foglio);
+    });
+    pagine.scrollTop = 0;
+    $("v-stato").textContent = (r.pagine.length === 1 ? "1 pagina" : r.pagine.length + " pagine") + " · " + Math.max(1, Math.round(byte.length / 1024)) +
+      " KB. Controlla il verbale qui sotto, poi premi “Scarica il PDF”.";
+    $("v-scarica").disabled = false;
+    $("v-scarica").focus();
+  } catch (e) {
+    if (giro !== V.giro) return;
+    $("v-stato").textContent = "";
+    $("v-errore").textContent = "Il verbale non è pronto: " + e.message; $("v-errore").hidden = false;
+  }
+}
+$("verbale").addEventListener("click", apriVerbale);
+$("v-scarica").addEventListener("click", () => {
+  if (!V.indirizzo) return;
+  const a = el("a", { download: V.nome, href: V.indirizzo });
   document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 });
+$("d-verbale").addEventListener("close", () => { V.giro++; lasciaIlPdf(); svuota($("v-pagine")); });
 
 // --- all'apertura ----------------------------------------------------------------------------------------------
 (async function apri() {

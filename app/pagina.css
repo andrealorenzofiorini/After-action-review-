@@ -1,5 +1,8 @@
 /* Revisione degli interventi. I colori sono quelli del marchio takit (versione A "Quota"), gli stessi della console e
    del login dello stack: ardesia, pannello, linea, segnale (arancio), cielo, neve, grigio. Niente da fuori. */
+/* Il carattere del verbale (lo stesso che sta dentro il PDF), solo per l'anteprima */
+@font-face { font-family: "Atkinson Verbale"; src: url("/caratteri/AtkinsonHyperlegibleNext-Regular.ttf") format("truetype"); font-weight: 400; font-display: block; }
+@font-face { font-family: "Atkinson Verbale"; src: url("/caratteri/AtkinsonHyperlegibleNext-Bold.ttf") format("truetype"); font-weight: 700; font-display: block; }
 :root { --fondo:#14181D; --carta:#1E242B; --bordo:#2E3640; --testo:#F2F4F6; --tenue:#A9B4C0; --primo:#FF7A1A; --info:#5BA8E6;
   --avviso:#FFC02E; --errore:#FF6B5E; --sopra:#262D36; --scuro:#0F1216; }
 * { box-sizing: border-box; }
@@ -86,6 +89,13 @@ dialog input, dialog textarea { width: 100%; }
 .salvato strong { display: block; }
 .salvato small { color: var(--tenue); display: block; }
 .salvato .riga { display: flex; gap: .5rem; margin-top: .4rem; flex-wrap: wrap; }
+/* l'anteprima del verbale: le pagine come fogli bianchi, una sotto l'altra */
+dialog.largo { width: min(940px, calc(100vw - 1rem)); height: calc(100vh - 2rem); max-height: none; padding: .8rem; }
+dialog.largo[open] { display: flex; flex-direction: column; }
+dialog.largo > h2, dialog.largo > p, dialog.largo > .in-fondo { flex: none; }
+#v-pagine { flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--scuro); border: 1px solid var(--bordo); border-radius: 8px; padding: .8rem; }
+.v-pagina { display: block; width: 100%; max-width: 820px; height: auto; margin: 0 auto .8rem; background: #fff; border-radius: 2px; box-shadow: 0 2px 12px #000a; }
+.v-pagina text { font-family: "Atkinson Verbale", system-ui, sans-serif; font-kerning: none; }
 
 @media (max-width: 899px) {
   /* sul telefono, in fila: mappa, comandi, linea del tempo, poi chat e persone */
